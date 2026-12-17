@@ -471,46 +471,48 @@ function displayPlanResult(data){
 
 function renderPlanReport(data) {
     const report = buildDetailedPlanReport(data);
-
     const parts = report.split("[PAGE_INSIGHTS_START]");
     const mainReport = parts[0];
-
-    let pageInsights = "";
-
-    if (parts.length > 1) {
-        pageInsights = parts[1].split("[PAGE_INSIGHTS_END]")[0];
-    }
-
+    const debugParts = parts.length > 1 ? parts[1].split("[PAGE_INSIGHTS_END]") : [];
+    const pageInsights = debugParts.join("\n").trim();
     const result = document.getElementById("result");
-
-    result.innerHTML = `
-<pre>${mainReport}</pre>
-
-${pageInsights ? `
-<button id="togglePageInsightsBtn">
-    Show Page Insights
-</button>
-
-<div id="pageInsightsContainer" style="display:none;">
-    <pre>${pageInsights}</pre>
-</div>
-` : ""}
-`;
-
-    const btn = document.getElementById("togglePageInsightsBtn");
-    const container = document.getElementById("pageInsightsContainer");
-
-    if (btn && container) {
-        btn.addEventListener("click", () => {
+    result.replaceChildren();
+    const main = document.createElement("pre");
+    main.textContent = mainReport;
+    result.appendChild(main);
+    if (pageInsights) {
+        const button = document.createElement("button");
+        button.id = "togglePageInsightsBtn";
+        button.textContent = "Show Page Insights";
+        const container = document.createElement("div");
+        container.id = "pageInsightsContainer";
+        container.style.display = "none";
+        const detail = document.createElement("pre");
+        detail.textContent = pageInsights;
+        container.appendChild(detail);
+        button.addEventListener("click", () => {
             const hidden = container.style.display === "none";
-
             container.style.display = hidden ? "block" : "none";
-
-            btn.textContent = hidden
-                ? "Hide Page Insights"
-                : "Show Page Insights";
+            button.textContent = hidden ? "Hide Page Insights" : "Show Page Insights";
         });
+        result.append(button, container);
     }
+}
+
+function formatEvidenceArea(parsed, quantityType, fallbackValue) {
+    const evidence = ((parsed.reconciled_quantities || {}).areas || {})[quantityType];
+    const value = evidence ? evidence.value : fallbackValue;
+    if (value === null || value === undefined) return "Not detected";
+    const number = Number(value);
+    if (!Number.isFinite(number)) return "Not detected";
+    let output = number.toLocaleString(undefined, { maximumFractionDigits: 2 }) + " sqft";
+    if (evidence) {
+        const phase = evidence.phase && evidence.phase !== "unknown" ? evidence.phase : "phase unconfirmed";
+        const basis = ["first_floor_area", "second_floor_area"].includes(quantityType)
+            && evidence.basis && evidence.basis !== "unspecified" ? evidence.basis + "; " : "";
+        output += ` (${basis}${phase}${evidence.requires_review ? "; verify" : ""})`;
+    }
+    return output;
 }
 
 function uniqueList(items) {
@@ -539,7 +541,9 @@ function hasText(items, keyword) {
 }
 
 function buildMissingInfo(parsed) {
-    const missing = [];
+    const missing = Array.isArray(parsed.quantity_review_notes)
+        ? [...parsed.quantity_review_notes]
+        : [];
 
     const scope = parsed.scope_of_work || [];
     const systems = parsed.mechanical_systems || [];
@@ -556,7 +560,14 @@ function buildMissingInfo(parsed) {
     }
 
     if (!area.deck_sqft && hasText(scope, "deck")) {
-        missing.push("Deck square footage not detected");
+        const exteriorEvidence = ((parsed.quantity_data || {}).raw_measurements || []).some(item =>
+            item.category === "area" && /\b(deck|patio|porch)\b/i.test(
+                (item.label || "") + " " + ((item.context || {}).text || "")
+            )
+        );
+        missing.push(exteriorEvidence
+            ? "Area readings near deck/patio/porch labels need review; a deck-only total is not resolved."
+            : "Deck square footage not detected");
     }
 
     if (hasText(scope, "retaining walls") || hasText(structural, "retaining wall")) {
@@ -608,7 +619,7 @@ function buildDetailedPlanReport(data){
 	}
 
 	if (parsed.area_breakdown && parsed.area_breakdown.garage_sqft) {
-    	lines.push(`Garage: ${Math.round(parsed.area_breakdown.garage_sqft).toLocaleString()} sqft`);
+    	lines.push(`Garage: ${formatEvidenceArea(parsed, "garage_area", parsed.area_breakdown.garage_sqft)}`);
 	}
 
 	if (parsed.area_breakdown && parsed.area_breakdown.living_sqft) {
@@ -798,7 +809,7 @@ function buildDetailedPlanReport(data){
     lines.push("---------------------------");
     lines.push(`Garage: ${
         parsed.garage && parsed.garage.present
-            ? "Yes" + (parsed.garage.sqft ? ` (${Math.round(parsed.garage.sqft).toLocaleString()} sqft)` : "")
+            ? "Yes" + (parsed.garage.sqft ? `; ${formatEvidenceArea(parsed, "garage_area", parsed.garage.sqft)}` : "")
             : "Not clearly detected"
     }`);
     lines.push(`Foundation: ${parsed.foundation_type || "Not detected"}`);
@@ -813,39 +824,39 @@ function buildDetailedPlanReport(data){
     	const area = parsed.area_breakdown;
 
    	 if (area.total_sqft) {
-       	 lines.push(`Total Area: ${Math.round(area.total_sqft).toLocaleString()} sqft`);
+       	 lines.push(`Total Area: ${formatEvidenceArea(parsed, "gross_floor_area", area.total_sqft)}`);
    	 }
 
     	if (area.conditioned_sqft) {
-        	lines.push(`Conditioned Area: ${Math.round(area.conditioned_sqft).toLocaleString()} sqft`);
+        	lines.push(`Conditioned Area: ${formatEvidenceArea(parsed, "conditioned_area", area.conditioned_sqft)}`);
     	}
 
     	if (area.living_sqft) {
-        	lines.push(`Living Area: ${Math.round(area.living_sqft).toLocaleString()} sqft`);
+        	lines.push(`Living Area: ${formatEvidenceArea(parsed, "living_area", area.living_sqft)}`);
     	}
 
     	if (area.first_floor_sqft) {
-       	 lines.push(`First Floor: ${Math.round(area.first_floor_sqft).toLocaleString()} sqft`);
+       	 lines.push(`First Floor: ${formatEvidenceArea(parsed, "first_floor_area", area.first_floor_sqft)}`);
     	}
 
     	if (area.second_floor_sqft) {
-        	lines.push(`Second Floor: ${Math.round(area.second_floor_sqft).toLocaleString()} sqft`);
+        	lines.push(`Second Floor: ${formatEvidenceArea(parsed, "second_floor_area", area.second_floor_sqft)}`);
     	}
 
     	if (area.garage_sqft) {
-      	  lines.push(`Garage Area: ${Math.round(area.garage_sqft).toLocaleString()} sqft`);
+      	  lines.push(`Garage Area: ${formatEvidenceArea(parsed, "garage_area", area.garage_sqft)}`);
     	}
 
   	  if (area.deck_sqft) {
-      	  lines.push(`Deck Area: ${Math.round(area.deck_sqft).toLocaleString()} sqft`);
+      	  lines.push(`Deck Area: ${formatEvidenceArea(parsed, "deck_area", area.deck_sqft)}`);
    	 }
 
   	  if (area.patio_sqft) {
-     	   lines.push(`Patio Area: ${Math.round(area.patio_sqft).toLocaleString()} sqft`);
+     	   lines.push(`Patio Area: ${formatEvidenceArea(parsed, "patio_area", area.patio_sqft)}`);
   	  }
 
    	 if (area.porch_sqft) {
-    	    lines.push(`Porch Area: ${Math.round(area.porch_sqft).toLocaleString()} sqft`);
+    	    lines.push(`Porch Area: ${formatEvidenceArea(parsed, "porch_area", area.porch_sqft)}`);
   	  }
 
 	} else {
@@ -862,7 +873,7 @@ function buildDetailedPlanReport(data){
 	if (q.areas && q.areas.length) {
 	    lines.push("Areas:");
 	    q.areas.slice(0, 12).forEach(item => {
-	        lines.push(`- ${item.label}: ${Math.round(item.value).toLocaleString()} ${item.unit}`);
+	        lines.push(`- ${item.label}: ${Number(item.value).toLocaleString(undefined, { maximumFractionDigits: 2 })} ${item.unit}`);
 	    });
 	    lines.push("");
 	}
@@ -870,7 +881,7 @@ function buildDetailedPlanReport(data){
 	if (q.linear_lengths && q.linear_lengths.length) {
 	    lines.push("Linear Measurements:");
 	    q.linear_lengths.slice(0, 12).forEach(item => {
-	        lines.push(`- ${item.label}: ${Math.round(item.value).toLocaleString()} ${item.unit}`);
+	        lines.push(`- ${item.label}: ${Number(item.value).toLocaleString(undefined, { maximumFractionDigits: 2 })} ${item.unit}`);
 	    });
 	    lines.push("");
 	}
@@ -1086,6 +1097,21 @@ function buildDetailedPlanReport(data){
 
 	
 	lines.push("[PAGE_INSIGHTS_START]");
+    const evidenceQuantity = parsed.quantity_data || {};
+    const rawMeasurements = evidenceQuantity.raw_measurements || [];
+    if (evidenceQuantity.evidence_version) {
+        lines.push("MEASUREMENT EVIDENCE");
+        lines.push(`Raw readings retained: ${rawMeasurements.length}`);
+        lines.push(`Raw area readings: ${rawMeasurements.filter(item => item.category === "area").length}`);
+        lines.push("Area source records (including existing, uncertain and regulatory readings):");
+        rawMeasurements.filter(item => item.category === "area").forEach(item => {
+            const source = item.source || {};
+            lines.push(`- Page ${source.page ?? "unknown"}, line ${source.line ?? "unknown"}: ${item.value} ${item.unit}; ${item.phase}; ${item.role}; ${item.label || "label uncertain"}`);
+            lines.push(`  Source: ${item.raw_text}; action: ${item.work_action}; ID: ${item.id}`);
+        });
+        lines.push("");
+    }
+
 	/* DEBUG SECTIONS */
 	lines.push("DEBUG / TECHNICAL ANALYSIS");
 	lines.push("==========================");
@@ -1269,16 +1295,13 @@ function autofillEstimatorFromPlan(parsed){
     document.getElementById("project").value = parsed.project_type || "";
     document.getElementById("scope").value = detectedScope;
 
-    if (parsed.estimated_size_sqft) {
-        document.getElementById("size").value =
-            Math.round(parsed.estimated_size_sqft) + " sqft";
-    }
+    document.getElementById("size").value = parsed.estimated_size_sqft
+        ? Math.round(parsed.estimated_size_sqft) + " sqft"
+        : "";
 
     document.getElementById("materials").value = parsed.materials_hint || "";
 
-    if (parsed.location_data && parsed.location_data.city) {
-        document.getElementById("city").value = parsed.location_data.city;
-    }
+    document.getElementById("city").value = (parsed.location_data || {}).city || "";
 
     const descriptionParts = [];
 
