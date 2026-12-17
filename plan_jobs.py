@@ -888,7 +888,6 @@ def reconcile_area_candidates(page_results):
         resolved[quantity_type] = resolved_area
 
     return resolved
-
     
 def validate_area_relationships(reconciled_quantities):
     areas = dict(reconciled_quantities or {})
@@ -963,6 +962,8 @@ def validate_area_relationships(reconciled_quantities):
     return areas
     
 def merge_page_results(page_results):
+    from evidence_engine import apply_area_evidence, collect_page_evidence
+
     merged = {}
     drawing_index = []
 
@@ -970,131 +971,78 @@ def merge_page_results(page_results):
         parsed = page_result.get("parsed") or {}
         page_type = page_result.get("page_type", "unknown")
         page_tags = page_result.get("page_tags", [])
-
-        raw_text = page_result.get("raw") or ""
-
+        # "raw" is the AI response. It is not the original drawing text.
+        source_text = page_result.get("source_text") or ""
         cleaned_parsed = strip_global_facts_from_local_page(
-            parsed=parsed,
-            page_type=page_type,
-            page_tags=page_tags,
-            page_text=raw_text
+            parsed=parsed, page_type=page_type, page_tags=page_tags,
+            page_text=source_text,
         )
-
         cleaned_parsed = apply_field_page_type_gate(cleaned_parsed, page_type)
-
         merged = merge_plan_data(merged, cleaned_parsed)
+        drawing_index.extend(extract_drawing_index_from_text(source_text) or [])
 
-        
-        possible_index = extract_drawing_index_from_text(raw_text)
-
-        if possible_index:
-            drawing_index.extend(possible_index)
-
-        reconciled_quantities = reconcile_area_candidates(page_results)
-        reconciled_quantities = validate_area_relationships(
-            reconciled_quantities
-        )
-
-        merged["reconciled_quantities"] = {
-            "areas": reconciled_quantities
-        }
-    
-        voted_facts, global_fact_confidence = vote_global_facts(page_results)
-    
-        # --------------------------------
-        # APPLY RECONCILED AREA QUANTITIES
-        # --------------------------------
-        area_breakdown = merged.get("area_breakdown") or {}
-    
-        gross = reconciled_quantities.get("gross_floor_area")
-        conditioned = reconciled_quantities.get("conditioned_area")
-        first_floor = reconciled_quantities.get("first_floor_area")
-        second_floor = reconciled_quantities.get("second_floor_area")
-        garage = reconciled_quantities.get("garage_area")
-        deck = reconciled_quantities.get("deck_area")
-    
-        if gross:
-            area_breakdown["total_sqft"] = gross["value"]
-    
-        if conditioned:
-            area_breakdown["conditioned_sqft"] = conditioned["value"]
-    
-        if first_floor:
-            area_breakdown["first_floor_sqft"] = first_floor["value"]
-    
-        if second_floor:
-            area_breakdown["second_floor_sqft"] = second_floor["value"]
-    
-        if garage:
-            area_breakdown["garage_sqft"] = garage["value"]
-
-        if garage:
-            merged["garage"] = {
-                "present": True,
-                "sqft": garage["value"]
-            }
-    
-        if deck:
-            area_breakdown["deck_sqft"] = deck["value"]
-    
-        merged["area_breakdown"] = area_breakdown
-    
-        # --------------------------------
-        # APPLY VOTED GLOBAL FACTS
-        # --------------------------------
-        for key, value in voted_facts.items():
-            merged[key] = value
-    
-        merged["global_fact_confidence"] = global_fact_confidence
-    
+    # Reconcile once after all pages, rather than once per page.
+    voted_facts, global_fact_confidence = vote_global_facts(page_results)
+    merged.update(voted_facts)
+    merged["global_fact_confidence"] = global_fact_confidence
     merged = sanitize_plan_data(merged)
 
-    merged["pages_analyzed"] = len(page_results)
+    readings, raw_pages = collect_page_evidence(page_results)
+    if raw_pages:
+        merged = apply_area_evidence(merged, readings)
+        merged["quantity_data"].pop("raw_extractions", None)
+        merged["quantity_data"]["raw_extraction_pages"] = raw_pages
+    else:
+        # Compatibility for callers/fixtures that predate the evidence layer.
+        areas = validate_area_relationships(reconcile_area_candidates(page_results))
+        merged["reconciled_quantities"] = {"areas": areas}
+        area_breakdown = dict(merged.get("area_breakdown") or {})
+        for field, kind in {
+            "total_sqft": "gross_floor_area", "conditioned_sqft": "conditioned_area",
+            "first_floor_sqft": "first_floor_area", "second_floor_sqft": "second_floor_area",
+            "garage_sqft": "garage_area", "deck_sqft": "deck_area",
+        }.items():
+            if kind in areas:
+                area_breakdown[field] = areas[kind]["value"]
+        merged["area_breakdown"] = area_breakdown
+        if "garage_area" in areas:
+            merged["garage"] = {"present": True, "sqft": areas["garage_area"]["value"]}
 
+    merged["pages_analyzed"] = len(page_results)
     merged["contractor_summary"] = build_contractor_plan_summary(merged)
     merged["plan_scores"] = build_plan_scores(merged)
 
     sheet_types = {}
     page_insights = []
-
     for page in page_results:
         page_type = page.get("page_type", "unknown")
         sheet_types[page_type] = sheet_types.get(page_type, 0) + 1
-
+        pre = page.get("pre_extracted") or page.get("parsed") or {}
+        quantity = pre.get("quantity_data") or {}
         page_insights.append({
-            "page": page.get("page"),
-            "page_type": page_type,
+            "page": page.get("page"), "page_type": page_type,
             "page_tags": page.get("page_tags", []),
-            "page_importance": page.get("page_importance", 1),
-            "mode": page.get("mode"),
+            "page_importance": page.get("page_importance", 1), "mode": page.get("mode"),
+            "raw_measurement_count": len(quantity.get("raw_measurements") or []),
             "insight": build_page_insight(
-                page_type,
-                apply_field_page_type_gate(page.get("parsed") or {}, page_type)
-            )
+                page_type, apply_field_page_type_gate(page.get("parsed") or {}, page_type)
+            ),
         })
-
     merged["sheet_type_summary"] = sheet_types
     merged["page_insights"] = page_insights
-
     if drawing_index:
-        # de-dupe again across pages
-        seen = set()
-        clean_index = []
-
+        seen, clean_index = set(), []
         for item in drawing_index:
             key = item.get("sheet")
             if key and key not in seen:
                 seen.add(key)
                 clean_index.append(item)
-
         merged["drawing_index"] = clean_index
         merged["contractor_priority_sheets"] = rank_contractor_relevant_sheets(clean_index)[:12]
-
     merged["notes"] = (
-        f"Background processing analyzed the first {len(page_results)} pages in batches. "
-        "Full-plan processing can be enabled after testing stability."
+        f"Background processing analyzed {len(page_results)} pages. "
+        "Raw measurements and unverified parser results are retained separately from resolved areas."
     )
-
     return merged
 
 def classify_plan_page(text):
@@ -1324,15 +1272,14 @@ def process_plan_job(job_id, client, file_bytes, filename):
 
             job["current_step"] = f"classified page as {page_type}"
 
+            # Preserve even a short native-text fragment on a scanned page.
+            pre_data = pre_extract_plan_data(
+                page_text or "", page_number=page_number, page_type=page_type
+            )
+            pre_data = sanitize_plan_data(pre_data)
+
             if page_text and len(page_text.strip()) > 50:
                 job["current_step"] = "pre-extracting page data"
-
-                pre_data = pre_extract_plan_data(
-                    page_text,
-                    page_number=page_number,
-                    page_type=page_type
-                )
-                pre_data = sanitize_plan_data(pre_data)
 
                 try:
                     job["current_step"] = "running AI text analysis"
@@ -1424,10 +1371,19 @@ def process_plan_job(job_id, client, file_bytes, filename):
                         "pre_extracted": {}
                     })
 
+            page_results[-1]["source_text"] = page_text or ""
+            if not page_results[-1].get("pre_extracted"):
+                page_results[-1]["pre_extracted"] = pre_data
+                page_results[-1]["parsed"] = merge_plan_data(
+                    pre_data, page_results[-1].get("parsed") or {}
+                )
+
             job["pages_processed"] = page_number
             job["progress"] = int((page_number / pages_to_process) * 90)
 
         final_result = merge_page_results(page_results)
+        from evidence_engine import compact_page_evidence
+        page_results = compact_page_evidence(page_results)
 
         job["status"] = "complete"
         job["progress"] = 100
