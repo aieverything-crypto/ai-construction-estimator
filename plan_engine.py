@@ -789,7 +789,15 @@ def sanitize_plan_data(data):
     return data
 
 def build_ai_prompt(extracted_text, pre_data):
-    pre_json = json.dumps(pre_data, indent=2)
+    # The evidence archive is deterministic and can be large. Do not pay
+    # to echo it to the model or invite the model to rewrite its provenance.
+    hints = dict(pre_data or {})
+    quantities = dict(hints.get("quantity_data") or {})
+    for key in ("raw_measurements", "raw_extractions", "raw_extraction_pages"):
+        quantities.pop(key, None)
+    hints["quantity_data"] = quantities
+    hints.pop("reconciled_quantities", None)
+    pre_json = json.dumps(hints, indent=2)
 
     return f"""
 Analyze this construction plan text and return ONLY valid JSON.
@@ -1030,14 +1038,31 @@ def analyze_uploaded_plan(client, file_obj):
                     "pre_extracted": {}
                 }
 
-            extracted_text = extract_pdf_text(file_bytes)
+            # Keep page boundaries for evidence in the small-PDF path too.
+            from evidence_engine import apply_area_evidence, collect_page_evidence
+            with fitz.open(stream=file_bytes, filetype="pdf") as document:
+                page_texts = [page.get_text() for page in document]
+            extracted_text = "\n".join(page_texts)
 
             # -------------------------
             # TEXT-BASED PDF
             # -------------------------
             if extracted_text and len(extracted_text.strip()) > 50:
                 pre_data = pre_extract_plan_data(extracted_text)
+                evidence_pages = []
+                for page_number, page_text in enumerate(page_texts, 1):
+                    page_quantities = extract_quantity_data(
+                        page_text, page_number=page_number, page_type="unknown"
+                    )
+                    evidence_pages.append({
+                        "page": page_number, "page_type": "unknown",
+                        "pre_extracted": {"quantity_data": page_quantities},
+                    })
+                readings, raw_pages = collect_page_evidence(evidence_pages)
                 pre_data = sanitize_plan_data(pre_data)
+                pre_data = apply_area_evidence(pre_data, readings)
+                pre_data["quantity_data"].pop("raw_extractions", None)
+                pre_data["quantity_data"]["raw_extraction_pages"] = raw_pages
 
                 try:
                     safe_text = limit_text(extracted_text, 12000)
@@ -1045,6 +1070,7 @@ def analyze_uploaded_plan(client, file_obj):
 
                     merged = merge_plan_data(pre_data, ai_parsed)
                     merged = sanitize_plan_data(merged)
+                    merged = apply_area_evidence(merged, readings)
 
                     return {
                         "mode": "pdf_text_hybrid",
