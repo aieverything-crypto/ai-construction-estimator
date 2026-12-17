@@ -887,6 +887,11 @@ def extract_quantity_data(
     page_number=None,
     page_type="unknown"
 ):
+    from copy import deepcopy
+    from evidence_engine import EVIDENCE_VERSION, capture_measurements
+
+    # Capture before any page-type gate. Unsupported/weak labels remain raw.
+    raw_measurements = capture_measurements(text, page_number, page_type)
     areas = extract_area_quantities(text)
 
     area_candidates = build_area_candidates(
@@ -905,6 +910,29 @@ def extract_quantity_data(
     roof_quantities = extract_roof_quantities(text)
     door_window_counts = extract_door_window_counts(text)
     floor_areas = extract_floor_area_quantities(text)
+
+    raw_extractions = deepcopy({
+        "areas": areas,
+        "candidates": area_candidates,
+        "floor_areas": floor_areas,
+        "linear_lengths": linear_lengths,
+        "walls": walls,
+        "structural": structural,
+        "services": services,
+        "pipe_sizes": pipe_sizes,
+        "slab_thicknesses": slab_thicknesses,
+        "lumber_sizes": lumber_sizes,
+        "roof_quantities": roof_quantities,
+        "door_window_counts": door_window_counts,
+    })
+    # These legacy parser outputs are unverified, not trusted quantities.
+    raw_extractions = {
+        "source_page": page_number,
+        "page_type": page_type or "unknown",
+        "extraction_mode": "text",
+        "evidence_status": "unverified_parser_output",
+        "data": raw_extractions,
+    }
 
     # --------------------------------
     # PAGE-TYPE QUANTITY GATING
@@ -1083,6 +1111,9 @@ def extract_quantity_data(
         roof_quantities["page_type"] = page_type
 
     return {
+        "evidence_version": EVIDENCE_VERSION,
+        "raw_measurements": raw_measurements,
+        "raw_extractions": raw_extractions,
         "areas": areas,
         "area_summary": build_area_summary(areas),
         "candidates": area_candidates,
