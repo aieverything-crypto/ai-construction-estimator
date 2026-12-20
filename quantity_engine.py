@@ -885,13 +885,18 @@ def build_area_candidates(area_items, page_number=None, page_type="unknown"):
 def extract_quantity_data(
     text,
     page_number=None,
-    page_type="unknown"
+    page_type="unknown",
+    sheet_info=None, layout=None,
 ):
     from copy import deepcopy
     from evidence_engine import EVIDENCE_VERSION, capture_measurements
 
     # Capture before any page-type gate. Unsupported/weak labels remain raw.
-    raw_measurements = capture_measurements(text, page_number, page_type)
+    sheet_info = sheet_info or {}
+    raw_measurements = capture_measurements(
+        text, page_number, page_type, sheet_info.get("sheet"), sheet_info.get("sheet_title"),
+        layout=layout,
+    )
     areas = extract_area_quantities(text)
 
     area_candidates = build_area_candidates(
@@ -939,6 +944,7 @@ def extract_quantity_data(
     # --------------------------------
 
     area_allowed = {
+        "project_data", "survey",
         "cover_sheet",
         "floor_plan",
         "site_civil",
@@ -995,6 +1001,7 @@ def extract_quantity_data(
     }
 
     openings_allowed = {
+        "window_schedule", "door_schedule",
         "floor_plan",
         "details"
     }
@@ -1029,6 +1036,7 @@ def extract_quantity_data(
         }
         
     floor_area_allowed = {
+        "project_data",
         "floor_plan",
         "cover_sheet"
     }
@@ -1128,3 +1136,50 @@ def extract_quantity_data(
         "door_window_counts": door_window_counts,
         "floor_areas": floor_areas,
     }
+def schedule_readings(text, kind, layout):
+    """Report printed totals and distinct schedule marks with their own scope."""
+    results = []
+    if kind == "door_schedule":
+        section = None
+        for line in text.splitlines():
+            heading = re.fullmatch(r"(?:(interior|exterior) )?doors? schedule(?:\s*[-:–]\s*(interior|exterior))?", line.strip(), re.I)
+            if heading:
+                section = (heading[1] or heading[2] or "all").lower()
+            total = re.fullmatch(r"grand total\s*[:=]?\s*(\d+)", line.strip(), re.I)
+            if total and section:
+                results.append(f"Door schedule ({section}) · {int(total[1])} listed")
+                section = None
+    if kind == "window_schedule":
+        marks = []
+        for cell in layout:
+            if not re.fullmatch(r"(?:W|GL|WIN)-?\d+[A-Z]?", cell["text"], re.I):
+                continue
+            x, y = cell["bbox"][:2]
+            row = sorted((c for c in layout if c["bbox"][0] > x
+                          and abs(c["bbox"][1] - y) < .45 * cell["size"]), key=lambda c:c["bbox"][0])
+            if any(re.search(r"\b(fixed|casement|hung|awning|sliding|slider|operable|hopper|tilt)\b", c["text"], re.I) for c in row):
+                marks.append(cell["text"])
+        if marks:
+            unique = list(dict.fromkeys(marks))
+            results.append(f"Glazing schedule · {len(unique)} distinct marks · " + ", ".join(unique))
+    if kind == "fire_protection":
+        for cell in layout:
+            if not re.search(r"total sprinklers (?:this |for )?project\b", cell["text"], re.I):
+                continue
+            x, y = cell["bbox"][2], cell["bbox"][1]
+            inline = re.search(r"project\s*[:=]?\s*(\d+)", cell["text"], re.I)
+            numbers = [c["text"] for c in layout if re.fullmatch(r"\d+", c["text"])
+                       and 0 <= c["bbox"][0]-x < 6*cell["size"] and abs(c["bbox"][1]-y) < .55*cell["size"]]
+            if inline or len(numbers) == 1:
+                results.append("Sprinklers · project total " + (inline[1] if inline else numbers[0]))
+    if kind == "electrical":
+        services = {}
+        for line in text.splitlines():
+            match = re.search(r"\b(\d{2,4})\s*(?:a|amps?)\s+(?:electrical )?service\b", line, re.I)
+            if match:
+                amps = int(match[1])
+                services[amps] = services.get(amps, False) or bool(re.search(r"basis of design|design basis", line, re.I))
+        for amps, basis in services.items():
+            label = "basis of design" if basis else "listed rating"
+            results.append(f"Electrical service · {amps} A ({label})")
+    return list(dict.fromkeys(results))
