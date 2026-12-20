@@ -9,6 +9,7 @@ except ImportError:
     fitz = None
 
 from plan_engine import (
+    analyze_schedule, apply_sheet_facts, classify_plan_page, iter_pdf_sheets, sheet_title_type,
     pre_extract_plan_data,
     sanitize_plan_data,
     analyze_pdf_text_with_ai,
@@ -47,6 +48,7 @@ def normalize_vote_value(value):
 
 PAGE_TYPE_VOTE_WEIGHTS = {
     "cover_sheet": 5,
+    "project_data": 5,
     "floor_plan": 4,
     "foundation": 3,
     "roof_plan": 3,
@@ -75,12 +77,11 @@ def vote_global_facts(page_results):
 
         parsed = apply_field_page_type_gate(parsed, page_type)
 
-        trusted = is_trusted_for_global_facts(page_type, page_tags)
-
-        if not trusted:
-            continue
-
         for field in GLOBAL_FACT_VOTE_FIELDS:
+            if not is_trusted_for_global_facts(page_type, page_tags) and field not in {
+                "foundation_type", "roof_type", "materials_hint"
+            }:
+                continue
             value = normalize_vote_value(parsed.get(field))
             if field == "estimated_size_sqft" and value is not None:
                 try:
@@ -283,7 +284,7 @@ def build_page_insight(page_type, parsed):
     if parsed.get("estimated_size_sqft") and page_type in ["cover_sheet", "floor_plan", "site_civil"]:
         clues.append(f"size: {int(round(parsed.get('estimated_size_sqft'))):,} sqft")
 
-    if parsed.get("stories") and page_type in ["cover_sheet", "floor_plan", "site_civil"]:
+    if parsed.get("stories") and page_type in ["cover_sheet", "floor_plan", "site_civil", "project_data"]:
         clues.append(f"stories: {parsed.get('stories')}")
 
     if parsed.get("bedrooms") and page_type in ["cover_sheet", "floor_plan"]:
@@ -314,7 +315,9 @@ def build_page_insight(page_type, parsed):
         clues.append("systems: " + ", ".join(systems[:5]))
 
     if not clues:
-        return f"{page_type} page analyzed, but no strong structured clues were detected."
+        if page_type == "unknown":
+            return "Check the title block. The available evidence could not identify the sheet."
+        return "Classified as " + page_type.replace("_", " ") + "."
 
     return f"{page_type} page contributed " + "; ".join(clues) + "."
 
@@ -447,6 +450,9 @@ def extract_drawing_index_from_text(text):
 def classify_sheet_discipline(sheet, title):
     text = f"{sheet} {title}".lower()
 
+    if "survey" in text:
+        return "civil"
+
     if sheet.startswith("A") or any(x in text for x in ["floor plan", "elevation", "section", "architectural"]):
         return "architectural"
 
@@ -536,6 +542,7 @@ GLOBAL_FACT_FIELDS = [
 ]
 
 GLOBAL_TRUSTED_PAGE_TYPES = [
+    "project_data",
     "cover_sheet",
     "floor_plan",
     "site_civil"
@@ -572,22 +579,22 @@ def is_legend_or_reference_page(page_text):
     return any(signal in t for signal in legend_signals)
     
 FIELD_ALLOWED_PAGE_TYPES = {
-    "project_type": ["cover_sheet", "floor_plan"],
+    "project_type": ["cover_sheet", "project_data", "floor_plan"],
 
-    "estimated_size_sqft": ["cover_sheet", "floor_plan"],
+    "estimated_size_sqft": ["cover_sheet", "project_data", "floor_plan"],
 
-    "stories": ["cover_sheet", "floor_plan"],
+    "stories": ["cover_sheet", "project_data", "floor_plan"],
 
-    "bedrooms": ["cover_sheet", "floor_plan"],
+    "bedrooms": ["cover_sheet", "project_data", "floor_plan"],
 
-    "bathrooms": ["cover_sheet", "floor_plan"],
+    "bathrooms": ["cover_sheet", "project_data", "floor_plan"],
 
-    "foundation_type": ["cover_sheet", "floor_plan", "foundation"],
+    "foundation_type": ["cover_sheet", "project_data", "floor_plan", "foundation"],
 
-    "roof_type": ["cover_sheet", "floor_plan", "roof_plan"],
+    "roof_type": ["cover_sheet", "project_data", "floor_plan", "roof_plan"],
 
     "materials_hint": [
-        "cover_sheet",
+        "cover_sheet", "project_data",
         "foundation",
         "structural",
         "roof_plan"
@@ -600,9 +607,9 @@ def apply_field_page_type_gate(parsed, page_type):
         return {}
 
     # Unknown pages should not contribute structured facts
-    if page_type == "unknown":
+    if page_type in {"unknown", "approvals", "green_building", "energy_calculations", "general_notes"}:
         return {
-            "notes": parsed.get("notes") or "Unknown page type; structured facts ignored."
+            "notes": parsed.get("notes") or "Reference or unclassified sheet. Measurements retained for review."
         }
 
     cleaned = dict(parsed)
@@ -610,6 +617,9 @@ def apply_field_page_type_gate(parsed, page_type):
     for field, allowed_types in FIELD_ALLOWED_PAGE_TYPES.items():
         if field in cleaned and page_type not in allowed_types:
             cleaned.pop(field, None)
+
+    if page_type not in {"cover_sheet", "project_data", "site_civil", "survey"}:
+        cleaned.pop("site_constraints", None)
 
     # Discipline-specific cleanup
     if page_type in ["mechanical", "electrical", "plumbing"]:
@@ -966,6 +976,7 @@ def merge_page_results(page_results):
 
     merged = {}
     drawing_index = []
+    index_fallback = []
 
     for page_result in page_results:
         parsed = page_result.get("parsed") or {}
@@ -979,7 +990,13 @@ def merge_page_results(page_results):
         )
         cleaned_parsed = apply_field_page_type_gate(cleaned_parsed, page_type)
         merged = merge_plan_data(merged, cleaned_parsed)
-        drawing_index.extend(extract_drawing_index_from_text(source_text) or [])
+        code, title = page_result.get("sheet"), page_result.get("sheet_title")
+        if code and title:
+            discipline = page_type if page_type in {"structural", "mechanical", "electrical", "plumbing", "fire_protection"} else classify_sheet_discipline(code, title)
+            drawing_index.append({"sheet": code, "title": title, "discipline": discipline,
+                                  "page": page_result.get("page")})
+        elif page_type == "cover_sheet":
+            index_fallback.extend(extract_drawing_index_from_text(source_text))
 
     # Reconcile once after all pages, rather than once per page.
     voted_facts, global_fact_confidence = vote_global_facts(page_results)
@@ -1008,9 +1025,15 @@ def merge_page_results(page_results):
         if "garage_area" in areas:
             merged["garage"] = {"present": True, "sqft": areas["garage_area"]["value"]}
 
+    if raw_pages:
+        apply_sheet_facts(merged, page_results)
+    merged["analysis_modes"] = dict(Counter(p.get("mode", "unknown") for p in page_results))
     merged["pages_analyzed"] = len(page_results)
     merged["contractor_summary"] = build_contractor_plan_summary(merged)
     merged["plan_scores"] = build_plan_scores(merged)
+    if any(p.get("visual_schedule") and not p.get("schedule_transcripts") for p in page_results):
+        merged["plan_scores"]["estimate_confidence"] = "Incomplete schedule review"
+        merged["plan_scores"]["estimate_confidence_score"] = None
 
     sheet_types = {}
     page_insights = []
@@ -1021,6 +1044,8 @@ def merge_page_results(page_results):
         quantity = pre.get("quantity_data") or {}
         page_insights.append({
             "page": page.get("page"), "page_type": page_type,
+            "sheet": page.get("sheet"), "sheet_title": page.get("sheet_title"),
+            "sheet_facts": page.get("sheet_facts"), "classification_source": page.get("classification_source"),
             "page_tags": page.get("page_tags", []),
             "page_importance": page.get("page_importance", 1), "mode": page.get("mode"),
             "raw_measurement_count": len(quantity.get("raw_measurements") or []),
@@ -1030,146 +1055,22 @@ def merge_page_results(page_results):
         })
     merged["sheet_type_summary"] = sheet_types
     merged["page_insights"] = page_insights
-    if drawing_index:
-        seen, clean_index = set(), []
-        for item in drawing_index:
-            key = item.get("sheet")
-            if key and key not in seen:
-                seen.add(key)
-                clean_index.append(item)
-        merged["drawing_index"] = clean_index
-        merged["contractor_priority_sheets"] = rank_contractor_relevant_sheets(clean_index)[:12]
+    if drawing_index or index_fallback:
+        # A repeated drawing ID may be valid in a different submittal.
+        merged["drawing_index"] = drawing_index or index_fallback
+        merged["contractor_priority_sheets"] = rank_contractor_relevant_sheets(merged["drawing_index"])[:12]
     merged["notes"] = (
         f"Background processing analyzed {len(page_results)} pages. "
         "Raw measurements and unverified parser results are retained separately from resolved areas."
     )
     return merged
 
-def classify_plan_page(text):
-    t = (text or "").lower()
-
-    scores = {
-        "cover_sheet": 0,
-        "site_civil": 0,
-        "floor_plan": 0,
-        "foundation": 0,
-        "structural": 0,
-        "roof_plan": 0,
-        "mechanical": 0,
-        "electrical": 0,
-        "plumbing": 0,
-        "details": 0
-    }
-
-    rules = {
-        "cover_sheet": {
-            "cover sheet": 6,
-            "title sheet": 6,
-            "project information": 5,
-            "drawing index": 5,
-            "sheet index": 5,
-            "project data": 4,
-            "general notes": 1
-        },
-
-        "site_civil": {
-            "site plan": 6,
-            "grading plan": 6,
-            "drainage plan": 6,
-            "erosion control": 4,
-            "lot area": 3,
-            "setback": 2
-        },
-
-        "floor_plan": {
-            "floor plan": 7,
-            "upper level plan": 7,
-            "lower level plan": 7,
-            "first floor plan": 7,
-            "second floor plan": 7,
-            "bedroom": 1,
-            "kitchen": 1,
-            "living room": 1
-        },
-
-        "foundation": {
-            "foundation plan": 7,
-            "footing plan": 6,
-            "crawlspace plan": 6,
-            "slab plan": 5,
-            "footing": 1
-        },
-
-        "structural": {
-            "structural plan": 7,
-            "framing plan": 7,
-            "shear wall": 3,
-            "holdown": 3,
-            "beam schedule": 4,
-            "joist": 1
-        },
-
-        "roof_plan": {
-            "roof plan": 7,
-            "roof framing plan": 7,
-            "roof layout": 5,
-            "ridge": 1,
-            "standing seam": 1
-        },
-
-        "mechanical": {
-            "mechanical plan": 7,
-            "hvac plan": 7,
-            "mechanical schedule": 5,
-            "duct plan": 5,
-            "air handler": 2,
-            "heat pump": 2
-        },
-
-        "electrical": {
-            "electrical plan": 7,
-            "lighting plan": 6,
-            "power plan": 6,
-            "panel schedule": 6,
-            "receptacle": 2
-        },
-
-        "plumbing": {
-            "plumbing plan": 7,
-            "plumbing riser": 6,
-            "fixture schedule": 5,
-            "sanitary plan": 5,
-            "water service": 2,
-            "sewer lateral": 2
-        },
-
-        "details": {
-            "detail sheet": 6,
-            "wall section": 5,
-            "building section": 5,
-            "typical detail": 4,
-            "schedule": 1,
-            "section": 1
-        }
-    }
-
-    for page_type, keywords in rules.items():
-        for keyword, weight in keywords.items():
-            if keyword in t:
-                scores[page_type] += weight
-
-    best_type = max(scores, key=scores.get)
-    best_score = scores[best_type]
-
-    if best_score < 3:
-        return "unknown"
-
-    return best_type
-
-def classify_plan_page_tags(text):
-    primary = classify_plan_page(text)
+def classify_plan_page_tags(text, primary=None):
+    primary = primary or classify_plan_page(text)
 
     tags = [primary]
+    if primary in {"cover_sheet", "general_notes", "energy_calculations", "approvals", "green_building"}:
+        return tags
 
     t = (text or "").lower()
 
@@ -1214,8 +1115,8 @@ def classify_plan_page_tags(text):
 def score_page_importance(page_type, page_tags):
     score = 3
 
-    high_value = ["cover_sheet", "site_civil", "floor_plan", "foundation"]
-    medium_value = ["structural", "roof_plan", "mechanical", "electrical", "plumbing"]
+    high_value = ["cover_sheet", "project_data", "survey", "site_civil", "floor_plan", "foundation"]
+    medium_value = ["structural", "energy_calculations", "fire_protection", "roof_plan", "mechanical", "electrical", "plumbing"]
     low_value = ["details", "unknown"]
 
     if page_type in high_value:
@@ -1232,6 +1133,40 @@ def score_page_importance(page_type, page_tags):
             score += 1
 
     return max(1, min(10, score))
+
+
+def add_image_evidence(parsed, pre_data, sheet_info, page_number):
+    """Tag transcribed measurements separately from native PDF readings."""
+    from evidence_engine import capture_measurements, EVIDENCE_VERSION
+    title = parsed.get("sheet_title")
+    code = parsed.get("sheet_number")
+    code = code[:24] if isinstance(code, str) else None
+    if isinstance(title, str) and title.strip() and not sheet_info.get("sheet_title"):
+        title = title.strip()[:160]
+        kind = sheet_title_type(title, code)
+        if kind:
+            sheet_info.update(sheet=code, sheet_title=title, page_type=kind,
+                              classification_source="image transcription, verify")
+    rows = parsed.get("area_rows")
+    if not isinstance(rows, list):
+        return
+    quantity = pre_data.setdefault("quantity_data", {})
+    quantity["evidence_version"] = EVIDENCE_VERSION
+    records = quantity.setdefault("raw_measurements", [])
+    for row_index, row in enumerate(rows[:100]):
+        if not isinstance(row, str) or not row.strip():
+            continue
+        readings = capture_measurements(row[:300], page_number, sheet_info["page_type"],
+                                        sheet_info.get("sheet"), sheet_info.get("sheet_title"))
+        for item in readings:
+            if item["category"] != "area":
+                continue
+            item["id"] = f"image{row_index}:" + item["id"]
+            item["source"].update(extraction_mode="image_transcription", line=None,
+                                  char_start=None, char_end=None)
+            item["review_reasons"].append("verify image transcription")
+            records.append(item)
+
 
 def process_plan_job(job_id, client, file_bytes, filename):
     job = PLAN_JOBS[job_id]
@@ -1259,26 +1194,44 @@ def process_plan_job(job_id, client, file_bytes, filename):
         job["pages_target"] = pages_to_process
         page_results = []
 
-        for page_index in range(pages_to_process):
+        for page_index, (page_text, sheet_info, layout) in enumerate(iter_pdf_sheets(file_bytes, pages_to_process)):
             page_number = page_index + 1
 
             job["current_page"] = page_number
             job["current_step"] = "extracting page text"
 
-            page_text = extract_page_text(file_bytes, page_index)
-            page_type = classify_plan_page(page_text)
-            page_tags = classify_plan_page_tags(page_text)
+            page_type = sheet_info["page_type"]
+            page_tags = classify_plan_page_tags(page_text, page_type)
             page_importance = score_page_importance(page_type, page_tags)
 
             job["current_step"] = f"classified page as {page_type}"
 
             # Preserve even a short native-text fragment on a scanned page.
             pre_data = pre_extract_plan_data(
-                page_text or "", page_number=page_number, page_type=page_type
+                page_text or "", page_number=page_number, page_type=page_type,
+                sheet_info=sheet_info, layout=layout,
             )
             pre_data = sanitize_plan_data(pre_data)
 
-            if page_text and len(page_text.strip()) > 50:
+            if sheet_info["visual_schedule"] and page_type != "unknown":
+                job["current_step"] = "reading embedded schedule images"
+                mode, raw = "schedule_fallback", ""
+                if client is not None:
+                    try:
+                        raw, response = analyze_schedule(client, file_bytes, page_index, page_text)
+                        rows = response.get("schedule_rows")
+                        if isinstance(rows, list):
+                            sheet_info["schedule_transcripts"] = list(dict.fromkeys(
+                                row.strip()[:300] for row in rows[:25]
+                                if isinstance(row, str) and any(ch.isdigit() for ch in row)))
+                            mode = "schedule_image"
+                    except Exception as error:
+                        raw = type(error).__name__
+                page_results.append({"page": page_number, "page_tags": page_tags,
+                    "page_importance": page_importance, "mode": mode, "raw": raw,
+                    "parsed": pre_data, "pre_extracted": pre_data})
+            elif not sheet_info["visual_schedule"] and page_text and (len(page_text.strip()) > 50 or
+                              any(x["category"] == "area" for x in pre_data.get("quantity_data", {}).get("raw_measurements", []))):
                 job["current_step"] = "pre-extracting page data"
 
                 try:
@@ -1345,6 +1298,10 @@ def process_plan_job(job_id, client, file_bytes, filename):
                         
                         raw, parsed = analyze_image_with_ai(client, png_bytes)
                         parsed = sanitize_plan_data(parsed or {})
+                        add_image_evidence(parsed, pre_data, sheet_info, page_number)
+                        page_type = sheet_info["page_type"]
+                        page_tags = classify_plan_page_tags(page_text, page_type)
+                        page_importance = score_page_importance(page_type, page_tags)
 
                         page_results.append({
                             "page": page_number,
@@ -1371,6 +1328,7 @@ def process_plan_job(job_id, client, file_bytes, filename):
                         "pre_extracted": {}
                     })
 
+            page_results[-1].update(sheet_info)
             page_results[-1]["source_text"] = page_text or ""
             if not page_results[-1].get("pre_extracted"):
                 page_results[-1]["pre_extracted"] = pre_data
@@ -1385,7 +1343,6 @@ def process_plan_job(job_id, client, file_bytes, filename):
         from evidence_engine import compact_page_evidence
         page_results = compact_page_evidence(page_results)
 
-        job["status"] = "complete"
         job["progress"] = 100
         job["current_step"] = "complete"
         job["current_page"] = None
@@ -1396,6 +1353,7 @@ def process_plan_job(job_id, client, file_bytes, filename):
             "parsed": final_result,
             "page_results": page_results
         }
+        job["status"] = "complete"
 
     except Exception as e:
         print("Background plan job error:", e)
