@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html>
 <head>
+<meta charset="utf-8">
 <title>Construction AI Dashboard</title>
 
 <style>
@@ -85,6 +86,11 @@ button {
     color: #111827;
 }
 
+.result pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
 .green {
     background: #e6f4ea;
     color: #1e7e34;
@@ -154,6 +160,7 @@ button {
 <!-- PLAN UPLOAD RESTORED -->
 <div class="card">
 <h3>Upload Plan</h3>
+<small>AIas report 2.1</small>
 
 <input type="file" id="file">
 <button onclick="upload()">Analyze Plan</button>
@@ -276,20 +283,7 @@ async function upload(){
             document.getElementById("planStatus").innerText =
                 "Large plan detected (" + fileSizeMB.toFixed(1) + " MB). Starting background processing...";
 
-            const res = await fetch(BASE_URL + "/plan-jobs", {
-                method: "POST",
-                body: formData
-            });
-
-            const data = await res.json();
-
-            if(!res.ok){
-                document.getElementById("planStatus").innerText =
-                    "Background job failed to start: " + (data.error || "Unknown error");
-                return;
-            }
-
-            pollPlanJob(data.job_id);
+            await startBackgroundAnalysis(formData);
             return;
         }
 
@@ -312,12 +306,15 @@ async function upload(){
             return;
         }
 
+        if (data.mode === "visual_schedule_job" || data.mode === "too_many_pages_live" || data.mode === "pdf_no_text") {
+            await startBackgroundAnalysis(formData);
+            return;
+        }
         if (!res.ok) {
             document.getElementById("planStatus").innerText =
                 "Plan analysis failed: " + (data.error || text);
             return;
         }
-
         displayPlanResult(data);
 
     } catch(err){
@@ -327,6 +324,18 @@ async function upload(){
             "Plan analysis failed: " + err.message;
     }
 }
+async function startBackgroundAnalysis(formData) {
+    document.getElementById("planStatus").innerText = "Starting background plan analysis...";
+    const res = await fetch(BASE_URL + "/plan-jobs", {method: "POST", body: formData});
+    const data = await res.json();
+    if (!res.ok || !data.job_id) {
+        document.getElementById("planStatus").innerText =
+            "Background job failed to start: " + (data.error || "Missing job ID");
+        return;
+    }
+    pollPlanJob(data.job_id);
+}
+
 async function pollPlanJob(jobId){
     try {
         const res = await fetch(BASE_URL + "/plan-jobs/" + jobId);
@@ -454,12 +463,11 @@ function displayPlanResult(data){
         lines.push(`Risk Flags: ${parsed.risk_flags.join(", ")}`);
     }
 
-    if (parsed.notes) 
     if (parsed.notes) {
         lines.push(`Notes: ${parsed.notes}`);
     }
 
-        renderPlanReport(data);;
+    renderPlanReport(data);
 
     if (data.parsed) {
 		autofillEstimatorFromPlan(data.parsed);
@@ -499,6 +507,66 @@ function renderPlanReport(data) {
     }
 }
 
+function formatAreaNumber(value) {
+    return Number(value).toLocaleString(undefined, { maximumFractionDigits: 2 });
+}
+
+function formatAreaSource(source) {
+    if (!source || !source.page) return "";
+    return source.sheet ? `${source.sheet}, p. ${source.page}` : `p. ${source.page}`;
+}
+
+function appendAreaEvidence(lines, parsed) {
+    const resolved = parsed.reconciled_quantities || {};
+    const checks = resolved.area_checks || [];
+    if (checks.length) {
+        lines.push("", "Area checks");
+        for (const check of checks) {
+            const values = check.addends.map(formatAreaNumber).join(" + ");
+            const label = {gross: "Gross floor", conditioned: "Conditioned", exterior: "Exterior"}[check.basis];
+            lines.push(`- ${label || check.basis} · ${values} = ${formatAreaNumber(check.total)} sqft (p. ${check.pages.join(", ")})`);
+        }
+    }
+    const gross = (resolved.areas || {}).gross_floor_area;
+    if (gross && gross.verified_addends) {
+        const rounded = (gross.supporting_sources || []).find(item => item.value !== gross.value);
+        if (rounded) {
+            lines.push(`- Rounded gross area · ${formatAreaNumber(rounded.value)} sqft (${formatAreaSource(rounded.source)})`);
+        }
+    }
+    const readings = resolved.garage_readings || [];
+    if (readings.length > 1 || readings.some(row => !row.selected)) {
+        lines.push("", "Garage readings by use · do not add together");
+        for (const row of readings) {
+            const refs = uniqueList(row.sources.map(formatAreaSource)).join(" / ");
+            const phase = ["proposed", "new"].includes(row.phase) ? row.phase + " " : "";
+            const room = row.room_number ? " " + row.room_number : "";
+            const entity = row.entity ? " · " + row.entity : "";
+            const selected = row.selected ? " · selected" : "";
+            lines.push(`- ${formatAreaNumber(row.value)} sqft · ${phase}${row.purpose}${room}${entity}${selected} · ${refs}`);
+        }
+    }
+}
+
+function appendPageInsight(lines, item) {
+    const title = [item.sheet, item.sheet_title].filter(Boolean).join(" · ");
+    const importance = item.page_importance ? ` | importance: ${item.page_importance}/10` : "";
+    const tags = (item.page_tags || []).filter(tag => tag !== item.page_type);
+    const extra = tags.length ? " | tags: " + tags.join(", ") : "";
+    lines.push(`Page ${item.page} — ${item.page_type}${extra}${importance}`);
+    if (item.mode) lines.push("Analysis method · " + item.mode);
+    if (title || item.classification_source) {
+        lines.push([title, item.classification_source].filter(Boolean).join(" · "));
+    }
+    const facts = Object.entries(item.sheet_facts || {}).map(([key, value]) => {
+        if (key === "conditioned_sqft") return "conditioned area " + formatAreaNumber(value) + " sqft";
+        return key.replaceAll("_", " ") + " " + value;
+    });
+    if (facts.length) lines.push(facts.join(" · "));
+    if (item.insight && !(title && item.insight.startsWith("Classified as "))) lines.push(item.insight);
+    lines.push("");
+}
+
 function formatEvidenceArea(parsed, quantityType, fallbackValue) {
     const evidence = ((parsed.reconciled_quantities || {}).areas || {})[quantityType];
     const value = evidence ? evidence.value : fallbackValue;
@@ -510,7 +578,8 @@ function formatEvidenceArea(parsed, quantityType, fallbackValue) {
         const phase = evidence.phase && evidence.phase !== "unknown" ? evidence.phase : "phase unconfirmed";
         const basis = ["first_floor_area", "second_floor_area"].includes(quantityType)
             && evidence.basis && evidence.basis !== "unspecified" ? evidence.basis + "; " : "";
-        output += ` (${basis}${phase}${evidence.requires_review ? "; verify" : ""})`;
+        const source = formatAreaSource(evidence.source);
+        output += ` (${basis}${phase}${evidence.requires_review ? "; verify" : ""}${source ? " · " + source : ""})`;
     }
     return output;
 }
@@ -555,8 +624,8 @@ function buildMissingInfo(parsed) {
         missing.push("Main building square footage not detected");
     }
 
-    if (!area.garage_sqft && parsed.garage && parsed.garage.present) {
-        missing.push("Garage square footage not detected");
+    if (!area.garage_sqft && parsed.garage && parsed.garage.present && !missing.some(text => /garage/i.test(text))) {
+        missing.push("Overall garage floor area needs verification");
     }
 
     if (!area.deck_sqft && hasText(scope, "deck")) {
@@ -574,20 +643,20 @@ function buildMissingInfo(parsed) {
         missing.push("Retaining wall length/height not detected");
     }
 
-    if (hasText(scope, "electrical service") && !hasText(scope, "200") && !hasText(scope, "400")) {
-        missing.push("Electrical service size not detected");
+    const schedules = parsed.schedule_results || [];
+    const service = schedules.flatMap(sheet => sheet.entries).filter(line => line.startsWith("Electrical service"));
+    if (service.length) {
+        missing.push("Confirm site service selection against the electrical schedule.");
+    } else if (hasText(scope, "electrical service")) {
+        missing.push("Verify electrical service size.");
     }
-
-    if (!hasText(scope, "water service")) {
-        missing.push("Water service size not detected");
-    }
-
-    if (!hasText(scope, "sewer") && !hasText(scope, "septic")) {
-        missing.push("Sewer/septic connection not clearly detected");
-    }
-
-    if (hasText(systems, "heat pump") && !hasText(systems, "ton")) {
-        missing.push("HVAC tonnage not detected");
+    if (!hasText(scope, "water service")) missing.push("Verify water service size.");
+    if (!hasText(scope, "sewer") && !hasText(scope, "septic")) missing.push("Verify sewer or septic connection.");
+    if (hasText(systems, "heat pump") && !hasText(systems, "ton")) missing.push("Verify rated HVAC cooling capacity.");
+    for (const sheet of schedules) {
+        if (sheet.visual && !sheet.transcripts.length) {
+            missing.push(formatAreaSource(sheet) + " · Embedded table needs manual review.");
+        }
     }
 
     if (!parsed.roof_type) {
@@ -607,6 +676,16 @@ function buildDetailedPlanReport(data){
 
     lines.push("DETAILED PLAN ANALYSIS");
     lines.push("======================");
+    lines.push("Report 2.1 | Analyzer " + (parsed.analyzer_version || "version unavailable"));
+    if (parsed.analyzer_version !== "2.1") {
+        lines.push("Version mismatch. Check the backend deployment and start a new analysis.");
+    }
+    const modes = parsed.analysis_modes || {};
+    const fallback = (modes.page_text_preextract_only || 0) + (modes.schedule_fallback || 0);
+    if (fallback) lines.push("AI analysis unavailable on " + fallback + " page(s). Native text results retained.");
+    if (modes.page_image_error || modes.page_no_text) {
+        lines.push("Unreadable or failed image pages · " + ((modes.page_image_error || 0) + (modes.page_no_text || 0)));
+    }
     lines.push("");
 	
 	lines.push("QUICK CONTRACTOR SUMMARY");
@@ -615,7 +694,7 @@ function buildDetailedPlanReport(data){
 	lines.push(`Project Type: ${parsed.project_type || "Not detected"}`);
 
 	if (parsed.estimated_size_sqft) {
-    	lines.push(`Main Size: ${Math.round(parsed.estimated_size_sqft).toLocaleString()} sqft`);
+    	lines.push(`Main Size: ${formatAreaNumber(parsed.estimated_size_sqft)} sqft`);
 	}
 
 	if (parsed.area_breakdown && parsed.area_breakdown.garage_sqft) {
@@ -715,7 +794,7 @@ function buildDetailedPlanReport(data){
 	const riskGroups = [];
 
 	if (parsed.location_data && parsed.location_data.flood_zone) {
-    	riskGroups.push(`Flood risk / zone ${parsed.location_data.flood_zone}`);
+    	riskGroups.push(`Flood designation · ${parsed.location_data.flood_zone}`);
 	}
 
 	if (hasText(site, "grading") || hasText(site, "drainage")) {
@@ -794,15 +873,23 @@ function buildDetailedPlanReport(data){
     lines.push(`Plan Mode: ${data.mode || "unknown"}`);
     lines.push(`Total Pages: ${data.pages_requested || "N/A"}`);
     lines.push(`Pages Analyzed: ${data.pages_analyzed || "N/A"}`);
+    if (data.pages_analyzed && data.pages_requested > data.pages_analyzed) {
+        lines.push(`Partial set. ${data.pages_requested - data.pages_analyzed} pages were outside the page limit.`);
+    }
     lines.push(`Project Type: ${parsed.project_type || "Not detected"}`);
     lines.push(`Estimated Size: ${
         parsed.estimated_size_sqft
-            ? Math.round(parsed.estimated_size_sqft).toLocaleString() + " sqft"
+            ? formatAreaNumber(parsed.estimated_size_sqft) + " sqft"
             : "Not detected"
     }`);
     lines.push(`Stories: ${parsed.stories || "Not detected"}`);
     lines.push(`Bedrooms: ${parsed.bedrooms || "Not detected"}`);
-    lines.push(`Bathrooms: ${parsed.bathrooms || "Not detected"}`);
+    const bathTags = (parsed.room_tag_counts || {}).bathrooms;
+    if (bathTags && parsed.bathrooms !== bathTags) {
+        lines.push(`Bathroom tags: ${bathTags} (verify full and half baths)`);
+    } else {
+        lines.push(`Bathrooms: ${parsed.bathrooms ?? "Not detected"}`);
+    }
     lines.push("");
 
     lines.push("2. BUILDING CHARACTERISTICS");
@@ -824,7 +911,7 @@ function buildDetailedPlanReport(data){
     	const area = parsed.area_breakdown;
 
    	 if (area.total_sqft) {
-       	 lines.push(`Total Area: ${formatEvidenceArea(parsed, "gross_floor_area", area.total_sqft)}`);
+       	 lines.push(`Gross Floor Area: ${formatEvidenceArea(parsed, "gross_floor_area", area.total_sqft)}`);
    	 }
 
     	if (area.conditioned_sqft) {
@@ -847,7 +934,13 @@ function buildDetailedPlanReport(data){
       	  lines.push(`Garage Area: ${formatEvidenceArea(parsed, "garage_area", area.garage_sqft)}`);
     	}
 
-  	  if (area.deck_sqft) {
+        if (area.entry_sqft) {
+            lines.push(`Entry Area: ${formatEvidenceArea(parsed, "entry_area", area.entry_sqft)}`);
+        }
+        if (area.exterior_combined_sqft) {
+            lines.push(`Combined Exterior Area: ${formatEvidenceArea(parsed, "exterior_combined_area", area.exterior_combined_sqft)}`);
+        }
+        if (area.deck_sqft) {
       	  lines.push(`Deck Area: ${formatEvidenceArea(parsed, "deck_area", area.deck_sqft)}`);
    	 }
 
@@ -865,14 +958,23 @@ function buildDetailedPlanReport(data){
 
 	lines.push("");
 
-	lines.push("2C. QUANTITY TAKEOFF");
+    appendAreaEvidence(lines, parsed);
+    lines.push("");
+    lines.push("2C. QUANTITY TAKEOFF");
 	lines.push("--------------------");
 	
 	const q = parsed.quantity_data || {};
 	
+    for (const sheet of parsed.schedule_results || []) {
+        if (!sheet.entries.length && !sheet.transcripts.length) continue;
+        lines.push(formatAreaSource(sheet));
+        for (const entry of sheet.entries) lines.push("- " + entry);
+        for (const line of sheet.transcripts) lines.push("- Verify image reading · " + line);
+        lines.push("");
+    }
 	if (q.areas && q.areas.length) {
 	    lines.push("Areas:");
-	    q.areas.slice(0, 12).forEach(item => {
+	    q.areas.forEach(item => {
 	        lines.push(`- ${item.label}: ${Number(item.value).toLocaleString(undefined, { maximumFractionDigits: 2 })} ${item.unit}`);
 	    });
 	    lines.push("");
@@ -1106,8 +1208,8 @@ function buildDetailedPlanReport(data){
         lines.push("Area source records (including existing, uncertain and regulatory readings):");
         rawMeasurements.filter(item => item.category === "area").forEach(item => {
             const source = item.source || {};
-            lines.push(`- Page ${source.page ?? "unknown"}, line ${source.line ?? "unknown"}: ${item.value} ${item.unit}; ${item.phase}; ${item.role}; ${item.label || "label uncertain"}`);
-            lines.push(`  Source: ${item.raw_text}; action: ${item.work_action}; ID: ${item.id}`);
+            lines.push(`- Page ${source.page ?? "unknown"}${source.sheet ? " (" + source.sheet + ")" : ""}, line ${source.line ?? "unknown"}: ${item.value} ${item.unit}; ${item.phase}; ${item.role}; ${item.label || "label uncertain"}`);
+            lines.push(`  Source: ${item.raw_text}; action: ${item.work_action}; basis: ${item.basis}; method: ${source.extraction_mode}; ID: ${item.id}`);
         });
         lines.push("");
     }
@@ -1125,6 +1227,7 @@ function buildDetailedPlanReport(data){
 		Object.entries(parsed.sheet_type_summary).forEach(([type, count]) => {
 			lines.push(`${type}: ${count} page(s)`);
 		});
+        if (!parsed.sheet_type_summary.unknown) lines.push("unknown: 0 page(s)");
 
 		lines.push("");
 	}
@@ -1148,7 +1251,7 @@ function buildDetailedPlanReport(data){
 		lines.push("----------------------");
 
 		parsed.drawing_index.forEach(item => {
-			lines.push(`${item.sheet} — ${item.title} | ${item.discipline}`);
+			lines.push(`${item.page ? "p. " + item.page + " · " : ""}${item.sheet} — ${item.title} | ${item.discipline}`);
 		});
 
 		lines.push("");
@@ -1159,20 +1262,7 @@ function buildDetailedPlanReport(data){
 		lines.push("DEBUG / PAGE-BY-PAGE ANALYSIS");
 		lines.push("-------------");
 
-		parsed.page_insights.forEach(item => {
-
-			const tags = item.page_tags && item.page_tags.length
-				? ` | tags: ${item.page_tags.join(", ")}`
-				: "";
-
-			lines.push(`Page ${item.page} — ${item.page_type}${tags} | importance: ${item.page_importance}/10`);
-
-			lines.push(
-            item.insight || "No page-specific insight available."
-			);
-
-			lines.push("");
-		});
+        parsed.page_insights.forEach(item => appendPageInsight(lines, item));
 
 		lines.push("[PAGE_INSIGHTS_END]");
 	}
@@ -1192,7 +1282,8 @@ function buildDetailedPlanReport(data){
 		lines.push(`Complexity Score: ${parsed.plan_scores.complexity_score}/10`);
 		lines.push(`Site Risk Score: ${parsed.plan_scores.site_risk_score}/10`);
 		lines.push(`MEP Coordination Score: ${parsed.plan_scores.mep_coordination_score}/10`);
-		lines.push(`Estimate Confidence: ${parsed.plan_scores.estimate_confidence} (${parsed.plan_scores.estimate_confidence_score}/10)`);
+        const score = parsed.plan_scores.estimate_confidence_score;
+        lines.push("Estimate confidence · " + parsed.plan_scores.estimate_confidence + (score == null ? "" : " (" + score + "/10)"));
 		lines.push("");
 	}
 	
@@ -1205,6 +1296,10 @@ function buildDetailedPlanReport(data){
 				? ` | pages: ${info.source_pages.join(", ")}`
 				: "";
 
+            if (info.method) {
+                lines.push(`${field}: ${info.value} | ${info.method}${pages}`);
+                return;
+            }
 			lines.push(
 				`${field}: ${info.value} | confidence: ${info.confidence_percent}% | votes: ${info.votes}/${info.total_votes}${pages}`
 			);
