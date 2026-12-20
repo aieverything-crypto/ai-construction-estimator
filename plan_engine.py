@@ -1,10 +1,12 @@
 import base64
 import json
 import re
+import threading
+from contextlib import contextmanager
 
 from quantity_engine import extract_quantity_data, schedule_readings
 
-ANALYZER_VERSION = "2.1"
+ANALYZER_VERSION = "2.2"
 
 # PDF support
 try:
@@ -146,41 +148,83 @@ def identify_sheet(text, bookmark=None, block=None):
     return {"sheet": code, "sheet_title": title, "page_type": kind, "classification_source": source}
 
 
+# Keep rendering and document operations serialized, but release the lock before
+# a sheet goes to the network. Status requests never need this lock.
+_PDF_LOCK = threading.RLock()
+
+
+def release_pdf_cache():
+    if fitz is not None:
+        with _PDF_LOCK:
+            shrink = getattr(getattr(fitz, "TOOLS", None), "store_shrink", None)
+            if shrink:
+                try:
+                    shrink(100)
+                except (RuntimeError, ValueError):
+                    pass
+
+
+@contextmanager
+def _pdf_document(file_bytes):
+    with _PDF_LOCK:
+        document = fitz.open(stream=file_bytes, filetype="pdf")
+    try:
+        yield document
+    finally:
+        with _PDF_LOCK:
+            document.close()
+            release_pdf_cache()
+
+
+def extract_page_text(file_bytes, page_index):
+    """Compatibility helper for callers that only need one sheet."""
+    try:
+        with _PDF_LOCK, _pdf_document(file_bytes) as doc:
+            if 0 <= page_index < len(doc):
+                return doc[page_index].get_text() or ""
+    except Exception:
+        pass
+    return ""
+
+
 def iter_pdf_sheets(file_bytes, limit=None):
     """Extract native text and coordinates from the same text page, once per sheet."""
-    with fitz.open(stream=file_bytes, filetype="pdf") as document:
-        bookmarks = sheet_bookmarks(document)
-        for index in range(min(len(document), limit or len(document))):
-            layout, block, text = [], None, ""
-            try:
-                page = document[index]
-                native = page.get_textpage(flags=fitz.TEXTFLAGS_TEXT)
-                text = native.extractText()
-                for b in native.extractDICT()["blocks"]:
-                    for line in b.get("lines", []):
-                        spans = line["spans"]
-                        layout.append({
-                            "text": "".join(s["text"] for s in spans).strip(),
-                            "bbox": line["bbox"], "block": b["number"], "line": len(layout) + 1,
-                            "size": max((s["size"] for s in spans), default=0),
-                            "horizontal": line["dir"][0] > .98,
-                        })
-                block = _title_block(layout, page.cropbox.width, page.cropbox.height)
-            except (RuntimeError, ValueError, IndexError, KeyError):
-                layout = []
-            info = identify_sheet(text, bookmarks.get(index + 1), block)
-            info["sheet_facts"] = page_facts(text, info["page_type"])
-            info["schedule_readings"] = schedule_readings(text, info["page_type"], layout)
-            # Many CAD exports contain searchable title blocks around raster tables.
-            info["visual_schedule"] = False
-            if info["page_type"] in {"electrical", "plumbing", "mechanical", "window_schedule", "door_schedule", "schedule", "unknown"}:
+    with _pdf_document(file_bytes) as document:
+        with _PDF_LOCK:
+            bookmarks = sheet_bookmarks(document)
+            page_count = len(document)
+        for index in range(min(page_count, limit or page_count)):
+            with _PDF_LOCK:
+                layout, block, text = [], None, ""
                 try:
                     page = document[index]
-                    images = page.get_image_info()
-                    coverage = sum((fitz.Rect(img["bbox"]) & page.cropbox).get_area() for img in images)
-                    info["visual_schedule"] = coverage > .25 * page.cropbox.get_area()
-                except (RuntimeError, ValueError, IndexError, AttributeError):
-                    pass
+                    native = page.get_textpage(flags=fitz.TEXTFLAGS_TEXT)
+                    text = native.extractText()
+                    for b in native.extractDICT()["blocks"]:
+                        for line in b.get("lines", []):
+                            spans = line["spans"]
+                            layout.append({
+                                "text": "".join(s["text"] for s in spans).strip(),
+                                "bbox": line["bbox"], "block": b["number"], "line": len(layout) + 1,
+                                "size": max((s["size"] for s in spans), default=0),
+                                "horizontal": line["dir"][0] > .98,
+                            })
+                    block = _title_block(layout, page.cropbox.width, page.cropbox.height)
+                except (RuntimeError, ValueError, IndexError, KeyError):
+                    layout = []
+                info = identify_sheet(text, bookmarks.get(index + 1), block)
+                info["sheet_facts"] = page_facts(text, info["page_type"])
+                info["schedule_readings"] = schedule_readings(text, info["page_type"], layout)
+                # Many CAD exports contain searchable title blocks around raster tables.
+                info["visual_schedule"] = False
+                if info["page_type"] in {"electrical", "plumbing", "mechanical", "window_schedule", "door_schedule", "schedule", "unknown"}:
+                    try:
+                        page = document[index]
+                        images = page.get_image_info()
+                        coverage = sum((fitz.Rect(img["bbox"]) & page.cropbox).get_area() for img in images)
+                        info["visual_schedule"] = coverage > .25 * page.cropbox.get_area()
+                    except (RuntimeError, ValueError, IndexError, AttributeError):
+                        pass
             yield text, info, layout
 
 
@@ -454,9 +498,9 @@ def extract_pdf_text(file_bytes):
 
     try:
         text_parts = []
-        doc = fitz.open(stream=file_bytes, filetype="pdf")
-        for page in doc:
-            text_parts.append(page.get_text())
+        with _PDF_LOCK, _pdf_document(file_bytes) as doc:
+            for page in doc:
+                text_parts.append(page.get_text())
         return "\n".join(text_parts)
     except Exception:
         return None
@@ -470,16 +514,13 @@ def render_pdf_page_to_png(file_bytes, page_number=0, zoom=2):
         return None
 
     try:
-        doc = fitz.open(stream=file_bytes, filetype="pdf")
-
-        if page_number >= len(doc):
-            return None
-
-        page = doc[page_number]
-        matrix = fitz.Matrix(zoom, zoom)
-        pix = page.get_pixmap(matrix=matrix, alpha=False)
-
-        return pix.tobytes("png")
+        with _PDF_LOCK, _pdf_document(file_bytes) as doc:
+            if page_number >= len(doc):
+                return None
+            page = doc[page_number]
+            matrix = fitz.Matrix(zoom, zoom)
+            pix = page.get_pixmap(matrix=matrix, alpha=False)
+            return pix.tobytes("png")
 
     except Exception:
         return None
@@ -503,8 +544,8 @@ def get_pdf_page_count(file_bytes):
         return None
 
     try:
-        doc = fitz.open(stream=file_bytes, filetype="pdf")
-        return len(doc)
+        with _PDF_LOCK, _pdf_document(file_bytes) as doc:
+            return len(doc)
     except Exception:
         return None
 
@@ -1336,7 +1377,7 @@ def analyze_pdf_text_with_ai(client, extracted_text, pre_data):
 
 def schedule_images(file_bytes, index):
     """Render four overlapping detail views, bounding peak pixel memory per view."""
-    with fitz.open(stream=file_bytes, filetype="pdf") as document:
+    with _PDF_LOCK, _pdf_document(file_bytes) as document:
         page = document[index]
         w, h = page.rect.width, page.rect.height
         zoom = min(3, 1600 / (.53 * max(w, h)))
@@ -1488,7 +1529,9 @@ def analyze_uploaded_plan(client, file_obj):
         if is_pdf:
             page_count = get_pdf_page_count(file_bytes)
 
-            if page_count and page_count > 10:
+            if not page_count:
+                return {"mode": "plan_analysis_error", "parsed": {"notes": "Could not read PDF page count."}}
+            if page_count > 10:
                 return {
                     "mode": "too_many_pages_live",
                     "raw": f"PDF has {page_count} pages. Live analysis is limited to smaller plan files for now.",
@@ -1572,6 +1615,7 @@ def analyze_uploaded_plan(client, file_obj):
         try:
             raw, parsed = analyze_image_with_ai(client, file_bytes)
             parsed = sanitize_plan_data(parsed or {})
+            parsed["analyzer_version"] = ANALYZER_VERSION
 
             return {
                 "mode": "image",
