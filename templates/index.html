@@ -1,481 +1,488 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Construction AI Dashboard</title>
-
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AIas | Plan review and estimating</title>
 <style>
-body {
-    font-family: Arial;
-    background: #f4f6f8;
-    padding: 30px;
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body { margin: 0; padding: 26px 18px 48px; background: #f2f5f8; color: #17293b;
+       font: 16px/1.48 system-ui, sans-serif }
+.container { max-width: 1100px; margin: 0 auto }
+header, .row, .sectionHead { display: flex; align-items: center; justify-content: space-between; gap: 14px }
+header { margin-bottom: 20px }
+.brand { font-size: 22px; font-weight: 780; color: #1256a1; letter-spacing: -.5px }
+h1 { margin: 0; font-size: clamp(21px, 4vw, 28px); letter-spacing: -.6px }
+h2, h3, h4, p { margin: 0 }
+h2 { font-size: 19px }
+.card, .result { padding: 20px; background: white; border-radius: 12px; border: 1px solid #dbe3eb }
+.card { margin-bottom: 16px }
+.sectionHead { margin-bottom: 14px }
+small, .caption, #planStatus, #costStatus { font-size: 14px; color: #455d73; overflow-wrap: anywhere }
+fieldset { margin: 0; padding: 0; border: 0; min-width: 0 }
+.formGrid, .grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px }
+.wide { grid-column: span 2 }
+label, h4 { font-size: 14px; font-weight: 600; color: #354b60 }
+input, textarea, select { display: block; margin-top: 5px; padding: 10px 12px; border-radius: 7px;
+    background: white; width: 100%; min-width: 0; line-height: 1.3;
+    font-family: inherit; font-size: 16px; color: #17293b; border: 1px solid #bccbd8 }
+input, select { min-height: 46px }
+input[type=file] { margin: 0; font-size: 15px }
+textarea { resize: vertical }
+button { font: inherit; font-weight: 600; cursor: pointer; padding: 11px 18px; color: white;
+    background: #175ca7; border: 1px solid transparent; border-radius: 7px; min-height: 46px; flex-shrink: 0 }
+button:hover:enabled { background: #0e477f }
+button:disabled { opacity: .58; cursor: default }
+button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible {
+    outline: 3px solid #1879c8; outline-offset: 2px }
+#estimateButton { margin-top: 14px }
+#planStatus:not(:empty), #costStatus:not(:empty), #resumeButton { margin-top: 12px }
+#planStatus[data-state=error], #costStatus[data-state=error] { color: #9c241d }
+progress { margin-top: 12px; width: 100%; height: 10px; accent-color: #187654 }
+.switch { display: flex; gap: 8px; margin: 24px 0 12px }
+.switch button, #resumeButton, #togglePageInsightsBtn { border: 1px solid #b9cce1; color: #164e89; background: white }
+.switch button[aria-pressed=true] { background: #153957; border-color: #153957; color: white }
+.switch button[aria-pressed=false]:hover:enabled, #resumeButton:hover, #togglePageInsightsBtn:hover { background: #e6effa }
+.metric { padding: 16px; background: white; border-radius: 10px; border: 1px solid #dbe3eb }
+.metric h3 { margin-top: 5px; font-size: clamp(17px,2.1vw,23px); overflow-wrap: anywhere }
+.green { color: #176a49 }
+.yellow { color: #88510a }
+.red { color: #9c241d }
+.caption { margin-bottom: 10px }
+.result { overflow-wrap: anywhere }
+.result pre { margin: 0; white-space: pre-wrap; font: 15px/1.6 ui-monospace, monospace }
+#togglePageInsightsBtn, #pageInsightsContainer, #costResult { margin-top: 16px }
+#costResult h3 { font-size: 18px; margin: 1em 0 .4em }
+#costResult h3:first-child { margin-top: 0 }
+#costResult p { white-space: pre-line; margin-bottom: .4em }
+@media (max-width: 800px) {
+    .formGrid, .grid { grid-template-columns: repeat(2, minmax(0, 1fr)) }
 }
-
-.container {
-    max-width: 1100px;
-    margin: auto;
-}
-
-.card {
-    background: white;
-    padding: 20px;
-    border-radius: 10px;
-    margin-bottom: 15px;
-    box-shadow: 0 5px 15px rgba(0,0,0,0.05);
-}
-
-h2 {
-    margin-bottom: 20px;
-}
-
-input, textarea, select {
-    width: 100%;
-    padding: 12px;
-    margin-bottom: 12px;
-    border-radius: 6px;
-    border: 1px solid #ccc;
-}
-
-button {
-    padding: 14px;
-    background: #2c7be5;
-    color: white;
-    border: none;
-    border-radius: 6px;
-    cursor: pointer;
-    width: 100%;
-}
-
-.grid {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 15px;
-    margin-top: 20px;
-}
-
-.metric {
-    background: white;
-    padding: 20px;
-    border-radius: 10px;
-    text-align: center;
-    border: 1px solid #e5e7eb;
-}
-
-.result {
-    background: #ffffff;
-    color: #1f2937; /* dark gray instead of black */
-    padding: 20px;
-    border-radius: 10px;
-    white-space: pre-wrap;
-    margin-top: 20px;
-    font-family: Arial, sans-serif;
-    line-height: 1.6;
-    border: 1px solid #e5e7eb;
-}
-
-.result h2 {
-    color: #2c7be5;
-    margin-top: 15px;
-}
-
-.result h3 {
-    color: #374151;
-}
-
-.result strong {
-    color: #111827;
-}
-
-.result pre {
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-}
-
-.green {
-    background: #e6f4ea;
-    color: #1e7e34;
-    padding: 6px 12px;
-    border-radius: 6px;
-}
-
-.yellow {
-    background: #fff8e1;
-    color: #b58105;
-    padding: 6px 12px;
-    border-radius: 6px;
-}
-
-.red {
-    background: #fdecea;
-    color: #b02a37;
-    padding: 6px 12px;
-    border-radius: 6px;
-}
-
-.room-box {
-    background: white;
-    padding: 15px;
-    border-radius: 10px;
-    margin-top: 15px;
+@media (max-width: 580px) {
+    body { padding: 14px 10px 30px }
+    header, .row, .sectionHead { align-items: stretch; flex-direction: column; gap: 8px }
+    header { flex-direction: row; align-items: center }
+    header small { display: none }
+    .formGrid { grid-template-columns: 1fr }
+    .formGrid, .grid { gap: 10px }
+    .wide { grid-column: auto }
+    .switch button { flex: 1; font-size: 15px; padding: 10px 8px }
+    .metric, .card, .result { padding: 14px }
+    .result pre { font-size: 14px }
+    #estimateButton { width: 100% }
 }
 </style>
 </head>
-
 <body>
+<main class="container">
+<header>
+  <span class="brand">AIas</span>
+  <h1>Plan review and estimating</h1>
+  <small>Contractor dashboard</small>
+</header>
 
-<div class="container">
+<section class="card" aria-labelledby="uploadTitle">
+  <div class="sectionHead"><h2 id="uploadTitle">Upload plan</h2><small>AIas report 2.2</small></div>
+  <div class="row">
+    <input type="file" id="file" aria-label="Plan file" accept=".pdf,.png,.jpg,.jpeg,.webp">
+    <button id="planButton" type="button" onclick="upload()">Analyze Plan</button>
+  </div>
+  <progress id="progress" max="100" aria-label="Plan analysis progress" hidden></progress>
+  <p id="planStatus" role="status"></p>
+  <button id="resumeButton" type="button" hidden onclick="resumePlan()">Retry status check</button>
+</section>
 
-<h2>🏗 Contractor Decision Intelligence Dashboard</h2>
+<section class="card" aria-labelledby="estimateTitle">
+  <div class="sectionHead"><h2 id="estimateTitle">Project details</h2><small>Review the plan values before pricing.</small></div>
+  <fieldset id="estimator">
+    <div class="formGrid">
+      <label>Project type<input id="project" placeholder="House, office, etc."></label>
+      <label>Scope<select id="scope">
+        <option value="">Select scope</option>
+        <option value="ground_up">Ground Up</option>
+        <option value="framing">Framing</option>
+        <option value="foundation">Foundation</option>
+        <option value="electrical">Electrical</option>
+        <option value="plumbing">Plumbing</option>
+        <option value="hvac">HVAC</option>
+        <option value="roofing">Roofing</option>
+        <option value="interior">Interior</option>
+        <option value="remodel">Remodel</option>
+      </select></label>
+      <label>Size<input id="size" placeholder="2,000 sqft"></label>
+      <label>Materials<input id="materials" placeholder="Material or finish"></label>
+      <label>Client budget · optional<input id="budget" placeholder="Leave blank if unknown"></label>
+      <label>Timeline<input id="timeline" placeholder="12 months"></label>
+      <label class="wide">City<input id="city" placeholder="City and state"></label>
+      <label style="grid-column: 1 / -1">Project description<textarea id="description" rows="3" placeholder="Scope, access, construction details"></textarea></label>
+    </div>
+    <button id="estimateButton" type="button" onclick="send()">Analyze Project</button>
+  </fieldset>
+  <p id="costStatus" role="status"></p>
+</section>
 
-<!-- PROJECT INPUT -->
-<div class="card">
-
-<input id="project" placeholder="Project Type (House, Office, etc.)">
-
-<select id="scope">
-    <option value="">Select Scope</option>
-    <option value="ground_up">Ground Up</option>
-    <option value="framing">Framing</option>
-    <option value="foundation">Foundation</option>
-    <option value="electrical">Electrical</option>
-    <option value="plumbing">Plumbing</option>
-    <option value="hvac">HVAC</option>
-    <option value="roofing">Roofing</option>
-    <option value="interior">Interior</option>
-    <option value="remodel">Remodel</option>
-</select>
-
-<input id="size" placeholder="Size (e.g. 2000 sqft)">
-<input id="materials" placeholder="Materials">
-<input id="budget" placeholder="Budget">
-<input id="timeline" placeholder="Timeline">
-<input id="city" placeholder="City">
-
-<textarea id="description" placeholder="Project description"></textarea>
-
-<button onclick="send()">Analyze Project</button>
-
+<div id="reports" hidden>
+  <div class="switch" role="group" aria-label="Select report">
+    <button type="button" id="showPlan" aria-controls="planPanel" aria-pressed="false" onclick="selectReport('plan')">Plan analysis</button>
+    <button type="button" id="showCost" aria-controls="costPanel" aria-pressed="false" onclick="selectReport('cost')">Cost &amp; bid</button>
+  </div>
+  <section id="planPanel" aria-label="Plan analysis" hidden>
+    <p id="planLabel" class="caption"></p>
+    <div id="planResult" class="result"></div>
+  </section>
+  <section id="costPanel" aria-label="Cost and bid" hidden>
+    <p id="costLabel" class="caption"></p>
+    <div class="grid">
+      <div class="metric"><h4>Total Cost</h4><h3 id="cost"></h3></div>
+      <div class="metric"><h4>Recommended Bid</h4><h3 id="bid"></h3></div>
+      <div class="metric"><h4>Lead Score</h4><h3 id="score"></h3></div>
+      <div class="metric"><h4>Decision</h4><h3 id="decision"></h3></div>
+    </div>
+    <div id="costResult" class="result"></div>
+  </section>
 </div>
-
-<!-- PLAN UPLOAD RESTORED -->
-<div class="card">
-<h3>Upload Plan</h3>
-<small>AIas report 2.1</small>
-
-<input type="file" id="file">
-<button onclick="upload()">Analyze Plan</button>
-
-<p id="planStatus"></p>
-</div>
-
-<!-- METRICS -->
-<div class="grid">
-<div class="metric">
-<h4>Total Cost</h4>
-<h3 id="cost">Waiting for estimate</h3>
-</div>
-
-<div class="metric">
-<h4>Recommended Bid</h4>
-<h3 id="bid">Waiting for estimate</h3>
-</div>
-
-<div class="metric">
-<h4>Lead Score</h4>
-<h3 id="score">Waiting for estimate</h3>
-</div>
-
-<div class="metric">
-<h4>Decision</h4>
-<h3 id="decision">Waiting for estimate</h3>
-</div>
-</div>
-
-<div id="rooms" class="room-box"></div>
-
-<div id="result" class="result"></div>
-
-</div>
-
+</main>
 <script>
+// Render serves this dashboard from Flask. Keep the existing standalone GitHub Pages option.
+const BASE_URL = (location.protocol === "file:" || location.hostname.endsWith(".github.io"))
+    ? "https://ai-construction-estimator-k4dm.onrender.com" : "";
+const byId = id => document.getElementById(id);
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+const retryDelays = [2000, 4000, 8000, 12000, 15000];
+const jobKey = "aias.pendingPlanJob.v2";
+let pendingJob = null;
+let busy = false;
+let planName = "";
+let planFile = null;
+let hasCost = false;
 
-const BASE_URL = "https://ai-construction-estimator-k4dm.onrender.com";
-
-function formatMoney(x){
-    if (!x || isNaN(x)) return "-";
-    const rounded = Math.round(x / 1000) * 1000;
-    return "$" + rounded.toLocaleString();
+function setBusy(value) {
+    busy = value;
+    for (const id of ["file", "planButton", "estimator", "resumeButton"]) byId(id).disabled = value;
 }
 
-/* =========================
-   ANALYZE PROJECT
-========================= */
-async function send(){
+function statusText(id, message, error = false) {
+    const el = byId(id);
+    el.textContent = message;
+    el.dataset.state = error ? "error" : "";
+}
 
-    const scopeValue = document.getElementById("scope").value;
+function selectReport(which) {
+    byId("reports").hidden = !planName && !hasCost;
+    byId("showPlan").disabled = !planName;
+    byId("showCost").disabled = !hasCost;
+    const costSelected = hasCost && (which === "cost" || !planName);
+    byId("planPanel").hidden = !planName || costSelected;
+    byId("costPanel").hidden = !costSelected;
+    byId("showPlan").setAttribute("aria-pressed", String(!byId("planPanel").hidden));
+    byId("showCost").setAttribute("aria-pressed", String(costSelected));
+}
 
-    if(!scopeValue){
-        alert("Please select a scope");
+function clearEstimate() {
+    hasCost = false;
+    for (const id of ["cost", "bid", "score", "decision", "costLabel", "costResult"]) {
+        byId(id).replaceChildren();
+    }
+    byId("decision").className = "";
+    statusText("costStatus", "");
+    selectReport("plan");
+}
+
+function sameFile(a, b) {
+    return !!a && !!b && a.name === b.name && a.size === b.size && a.lastModified === b.lastModified;
+}
+
+byId("estimator").addEventListener("input", () => {
+    if (hasCost) {
+        clearEstimate();
+        statusText("costStatus", "Details changed. Choose Analyze Project to update the estimate.");
+    }
+});
+byId("file").addEventListener("change", () => {
+    clearEstimate();
+    if (pendingJob) rememberJob(null);
+    if (planName) byId("planLabel").textContent = "Last successful plan · " + planName;
+    statusText("planStatus", byId("file").files.length ? "Choose Analyze Plan to read the selected file." : "");
+});
+
+function rememberJob(id) {
+    // Only the opaque job ID is kept in this tab, never plans, bids or client details.
+    pendingJob = id;
+    byId("resumeButton").hidden = !id || busy;
+    try {
+        if (id) sessionStorage.setItem(jobKey, id);
+        else sessionStorage.removeItem(jobKey);
+    } catch { /* The open tab can still reconnect when storage is disabled. */ }
+}
+
+class RequestError extends Error {
+    constructor(message, retryable = false, status = 0) {
+        super(message);
+        this.retryable = retryable;
+        this.status = status;
+    }
+}
+
+function isRecord(value) {
+    return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+async function requestJSON(path, options = {}, timeout = 300000) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeout);
+    let response, body;
+    try {
+        response = await fetch(BASE_URL + path, {...options, cache: "no-store", signal: controller.signal});
+        body = (await response.text()).trim();
+    } catch (error) {
+        throw new RequestError(controller.signal.aborted ?
+            "The server took too long to reply." : "The connection was interrupted.", true);
+    } finally {
+        clearTimeout(timer);
+    }
+    let data;
+    if (body) {
+        try { data = JSON.parse(body); } catch { /* The HTTP status still matters. */ }
+    }
+    if (!response.ok) {
+        const code = response.status;
+        const detail = typeof data?.error === "string" ? data.error :
+            (code === 413 ? "The file exceeded the server upload limit." : "Server request failed.");
+        throw new RequestError(detail + " (HTTP " + code + ")", [408, 425, 429].includes(code) || code >= 500, code);
+    }
+    if (!isRecord(data)) {
+        throw new RequestError(!body ? "The server sent an empty response." :
+            "The server sent an incomplete or unreadable response.", true, response.status);
+    }
+    return data;
+}
+
+function formatMoney(value) {
+    if (value == null || value === "" || !Number.isFinite(Number(value))) return "—";
+    return Number(value).toLocaleString("en-US", {style: "currency", currency: "USD", maximumFractionDigits: 0});
+}
+
+function renderCostReport(text) {
+    const container = byId("costResult");
+    container.replaceChildren();
+    for (const line of text.split(/\r?\n/)) {
+        const title = line.match(/^\s*#{1,4}\s+(.+)/);
+        if (!line.trim()) continue;
+        const node = document.createElement(title ? "h3" : "p");
+        node.textContent = title ? title[1] : line;
+        container.appendChild(node);
+    }
+}
+
+async function send() {
+    if (busy) return;
+    const selected = byId("file").files[0];
+    if (planName && selected && !sameFile(selected, planFile)) {
+        statusText("costStatus", "Analyze the selected file first. The current project details belong to the previous plan.", true);
         return;
     }
-
-    const payload = {
-        project: document.getElementById("project").value,
-        scope: scopeValue.toLowerCase().trim(),
-        size: document.getElementById("size").value,
-        materials: document.getElementById("materials").value,
-        budget: document.getElementById("budget").value,
-        timeline: document.getElementById("timeline").value,
-        city: document.getElementById("city").value,
-        description: document.getElementById("description").value
-    };
-
-    console.log("PAYLOAD:", payload);
-
-    document.getElementById("result").innerText = "Analyzing...";
-
+    if (!byId("scope").value) {
+        statusText("costStatus", "Choose a scope before calculating the estimate.", true);
+        byId("scope").focus();
+        return;
+    }
+    const payload = {};
+    for (const key of ["project","scope","size","materials","budget","timeline","city","description"]) {
+        payload[key] = byId(key).value.trim();
+    }
+    clearEstimate();
+    setBusy(true);
+    statusText("costStatus", "Calculating costs and bid options…");
     try {
-
-        const res = await fetch(BASE_URL + "/analyze", {
-            method: "POST",
-            headers: {"Content-Type":"application/json"},
-            body: JSON.stringify(payload)
+        const response = await requestJSON("/analyze", {
+            method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)
         });
-
-        const result = await res.json();
-
-        const d = result.data;
-
-        document.getElementById("cost").innerText = formatMoney(d.total_cost);
-        document.getElementById("bid").innerText = formatMoney(d.recommended_bid);
-        document.getElementById("score").innerText = d.lead_score + "/10";
-
-        document.getElementById("decision").innerHTML =
-            `<span class="${d.decision_color}">${d.decision}</span>`;
-
-        document.getElementById("result").innerText = result.analysis;
-
-    } catch(err){
-        document.getElementById("result").innerText = "Error";
-    }
-}
-
-/* =========================
-   ANALYZE PLAN
-========================= */
-async function upload(){
-    const file = document.getElementById("file").files[0];
-
-    if(!file){
-        alert("Upload a file first");
-        return;
-    }
-
-    const fileSizeMB = file.size / (1024 * 1024);
-    const formData = new FormData();
-    formData.append("file", file);
-
-    document.getElementById("planStatus").innerText = "Uploading plan...";
-
-    try {
-
-        if(fileSizeMB > 20){
-            document.getElementById("planStatus").innerText =
-                "Large plan detected (" + fileSizeMB.toFixed(1) + " MB). Starting background processing...";
-
-            await startBackgroundAnalysis(formData);
-            return;
+        const d = response.data;
+        if (!isRecord(d) || [d.total_cost, d.recommended_bid].some(n => n == null || !Number.isFinite(Number(n)))) {
+            throw new Error("The server did not return the required cost and bid values.");
         }
+        const pending = !payload.budget || d.budget_status === "not_provided" ||
+                        d.budget_status === "zero" || (d.budget != null && Number(d.budget) <= 0);
+        byId("cost").textContent = formatMoney(d.total_cost);
+        byId("bid").textContent = formatMoney(d.recommended_bid);
+        byId("score").textContent = pending ? "Pending" : d.lead_score == null ? "—" : d.lead_score + "/10";
+        byId("decision").textContent = pending ? "Needs budget" : d.decision || "Review";
+        byId("decision").className = pending ? "yellow" :
+            ["red", "green", "yellow"].includes(d.decision_color) ? d.decision_color : "";
+        let analysis = typeof response.analysis === "string" ? response.analysis : "";
+        if (pending && !["not_provided","zero"].includes(d.budget_status)) {
+            // An older backend may incorrectly advise rejecting a job with no budget.
+            analysis = ["Enter a positive client budget to assess affordability.",
+                "## Cost breakdown", "Materials  " + formatMoney(d.material_cost), "Labor  " + formatMoney(d.labor_cost),
+                "## Bid options", "Minimum  " + formatMoney(d.min_bid), "Aggressive  " + formatMoney(d.aggressive_bid),
+                "Recommended  " + formatMoney(d.recommended_bid)].join("\n");
+        }
+        renderCostReport(analysis || "No additional bid notes were returned.");
+        const category = String(d.project_type || "").replace(/_project$/, "").replaceAll("_", " ");
+        const pricing = category ? category[0].toUpperCase() + category.slice(1) + " pricing" : "";
+        const size = d.size_sqft ? Number(d.size_sqft).toLocaleString("en-US") + " sqft" : payload.size;
+        const basis = d.base_cost_per_sqft != null
+            ? "$" + Number(d.base_cost_per_sqft).toLocaleString("en-US", {maximumFractionDigits: 2}) +
+              "/sqft before adjustments" : "";
+        byId("costLabel").textContent = [planName || payload.project || "Manual estimate", pricing, size,
+            basis, pending ? "Budget review pending" : "Budget " + formatMoney(d.budget)]
+            .filter(Boolean).join(" · ");
+        hasCost = true;
+        selectReport("cost");
+        statusText("costStatus", planName ? "Estimate ready. Choose Plan analysis to review the drawings again." : "Estimate ready.");
+    } catch (err) {
+        statusText("costStatus", "Estimate unavailable. " + err.message, true);
+    } finally {
+        setBusy(false);
+    }
+}
 
-        document.getElementById("planStatus").innerText = "Analyzing plan...";
+function validReport(data) {
+    return isRecord(data) && isRecord(data.parsed) && Object.keys(data.parsed).length > 0;
+}
 
-        const res = await fetch(BASE_URL + "/analyze-plan", {
-            method: "POST",
-            body: formData
-        });
-
-        const text = await res.text();
-        console.log("RAW PLAN RESPONSE:", text);
-
-        let data = {};
+async function pollPlanJob(id) {
+    let failures = 0;
+    while (pendingJob === id) {
+        let job;
         try {
-            data = JSON.parse(text);
-        } catch (e) {
-            document.getElementById("planStatus").innerText =
-                "Plan analysis failed: server did not return JSON";
+            job = await requestJSON("/plan-jobs/" + encodeURIComponent(id) + "?view=report", {}, 30000);
+            if (job.job_id && job.job_id !== id) {
+                throw new RequestError("The response belongs to a different job.");
+            }
+            if (!["queued", "processing", "complete", "failed"].includes(job.status) ||
+                (job.status === "complete" && !validReport(job.result))) {
+                throw new RequestError("The plan status or completed report was incomplete.", true);
+            }
+        } catch (err) {
+            if (pendingJob !== id) return;
+            if (!err.retryable) {
+                rememberJob(null);
+                if ([404,410].includes(err.status)) {
+                    throw new Error("This job is no longer available. It may have expired or the server restarted. Choose Analyze Plan to start a new run.");
+                }
+                throw err;
+            }
+            if (failures >= retryDelays.length) {
+                throw new Error(err.message + " Choose Retry status check to reconnect without uploading the plan again.");
+            }
+            const delay = retryDelays[failures++];
+            statusText("planStatus", err.message + " Checking the same job again in " +
+                (delay / 1000) + " seconds (" + failures + "/" + retryDelays.length + ").");
+            await wait(delay);
+            continue;
+        }
+        if (pendingJob !== id) return;
+        failures = 0;
+        if (job.status === "failed") {
+            rememberJob(null);
+            throw new Error(job.error || "The plan job failed.");
+        }
+        if (job.status === "complete") {
+            displayPlanResult(job.result, job.filename || byId("file").files[0]?.name || "Uploaded plan");
+            rememberJob(null);
             return;
         }
-
-        if (data.mode === "visual_schedule_job" || data.mode === "too_many_pages_live" || data.mode === "pdf_no_text") {
-            await startBackgroundAnalysis(formData);
-            return;
-        }
-        if (!res.ok) {
-            document.getElementById("planStatus").innerText =
-                "Plan analysis failed: " + (data.error || text);
-            return;
-        }
-        displayPlanResult(data);
-
-    } catch(err){
-        console.error("UPLOAD ERROR:", err);
-
-        document.getElementById("planStatus").innerText =
-            "Plan analysis failed: " + err.message;
+        const pct = Math.min(99, Math.max(0, Number(job.progress) || 0));
+        byId("progress").value = pct;
+        statusText("planStatus", "Processing plan · " + pct + "% · Page " +
+            (job.current_page || job.pages_processed || 0) + " of " + (job.pages_target || "?") +
+            " · " + (job.current_step || job.status));
+        await wait(2000);
     }
 }
-async function startBackgroundAnalysis(formData) {
-    document.getElementById("planStatus").innerText = "Starting background plan analysis...";
-    const res = await fetch(BASE_URL + "/plan-jobs", {method: "POST", body: formData});
-    const data = await res.json();
-    if (!res.ok || !data.job_id) {
-        document.getElementById("planStatus").innerText =
-            "Background job failed to start: " + (data.error || "Missing job ID");
+
+async function startBackgroundAnalysis(form) {
+    statusText("planStatus", "Uploading the PDF for background analysis…");
+    const data = await requestJSON("/plan-jobs", {method: "POST", body: form});
+    if (typeof data.job_id !== "string" || !data.job_id.trim()) {
+        throw new Error("No job ID was returned. The upload was not repeated.");
+    }
+    rememberJob(data.job_id);
+    await pollPlanJob(data.job_id);
+}
+
+async function runPlan(task) {
+    if (busy) return;
+    setBusy(true);
+    clearEstimate();
+    if (planName) byId("planLabel").textContent = "Previous successful report · " + planName;
+    byId("progress").hidden = false;
+    byId("progress").removeAttribute("value");
+    byId("resumeButton").hidden = true;
+    try {
+        await task();
+    } catch (err) {
+        statusText("planStatus", "Plan update incomplete. " + err.message, true);
+    } finally {
+        setBusy(false);
+        byId("progress").hidden = true;
+        byId("resumeButton").hidden = !pendingJob;
+    }
+}
+
+async function resumePlan() {
+    if (!pendingJob) return;
+    await runPlan(async () => {
+        statusText("planStatus", "Reconnecting to the existing plan job…");
+        await pollPlanJob(pendingJob);
+    });
+}
+
+async function upload() {
+    if (busy) return;
+    const file = byId("file").files[0];
+    if (!file) {
+        statusText("planStatus", "Select a plan file first.", true);
         return;
     }
-    pollPlanJob(data.job_id);
+    const isPDF = /\.pdf$/i.test(file.name);
+    const large = file.size > 20 * 1024 * 1024;
+    if (!isPDF && (large || !/\.(png|jpe?g|webp)$/i.test(file.name))) {
+        statusText("planStatus", "Upload a PDF or a PNG, JPG or WebP image up to 20 MB.", true);
+        return;
+    }
+    await runPlan(async () => {
+        rememberJob(null);
+        const form = new FormData();
+        form.append("file", file);
+        if (large) return startBackgroundAnalysis(form);
+        statusText("planStatus", "Uploading and analyzing the plan…");
+        const data = await requestJSON("/analyze-plan?view=report", {method: "POST", body: form});
+        if (isPDF && ["visual_schedule_job","too_many_pages_live","pdf_no_text","file_too_large"].includes(data.mode)) {
+            return startBackgroundAnalysis(form);
+        }
+        if (["unsupported_file_type","file_too_large","image_error","plan_analysis_error"].includes(data.mode)) {
+            throw new Error(data.parsed?.notes || "The selected file could not be read.");
+        }
+        if (!validReport(data)) throw new Error("The server did not return a complete plan report.");
+        displayPlanResult(data, file.name);
+    });
 }
 
-async function pollPlanJob(jobId){
-    try {
-        const res = await fetch(BASE_URL + "/plan-jobs/" + jobId);
-        const job = await res.json();
-
-        if(!res.ok){
-            document.getElementById("planStatus").innerText =
-                "Job status failed: " + (job.error || "Unknown error");
-            return;
-        }
-
-        document.getElementById("planStatus").innerText =
-			`Processing plan... ${job.progress}% | Page ${job.current_page || job.pages_processed}/${job.pages_target || "?"} | ${job.current_step || ""}`;
-
-        if(job.status === "complete"){
-            document.getElementById("planStatus").innerText = "Background plan analysis complete.";
-            displayPlanResult(job.result);
-            return;
-        }
-
-        if(job.status === "failed"){
-            document.getElementById("planStatus").innerText =
-                "Background plan analysis failed: " + (job.error || "Unknown error");
-            return;
-        }
-
-        setTimeout(() => pollPlanJob(jobId), 2000);
-
-    } catch(err){
-        console.error("POLL ERROR:", err);
-        document.getElementById("planStatus").innerText =
-            "Polling failed: " + err.message;
-    }
-}
-
-
-
-function displayPlanResult(data){
-    const parsed = data.parsed || {};
-
-    const lines = [];
-
-    lines.push("PLAN ANALYSIS");
-    lines.push("-------------");
-    lines.push(`Mode: ${data.mode || "unknown"}`);
-
-    if (data.pages_requested) {
-        lines.push(`Total Pages: ${data.pages_requested}`);
-    }
-
-    if (data.pages_analyzed) {
-        lines.push(`Pages Analyzed: ${data.pages_analyzed}`);
-    }
-
-    if (parsed.project_type) {
-        lines.push(`Project Type: ${parsed.project_type}`);
-    }
-
-    if (parsed.estimated_size_sqft) {
-        lines.push(`Estimated Size: ${Math.round(parsed.estimated_size_sqft).toLocaleString()} sqft`);
-    }
-
-    if (parsed.stories != null) {
-        lines.push(`Stories: ${parsed.stories}`);
-    }
-
-    if (parsed.bedrooms != null && parsed.bedrooms > 0) {
-        lines.push(`Bedrooms: ${parsed.bedrooms}`);
-    }
-
-    if (parsed.bathrooms != null && parsed.bathrooms > 0) {
-        lines.push(`Bathrooms: ${parsed.bathrooms}`);
-    }
-
-    if (parsed.garage && parsed.garage.present) {
-        const garageText = parsed.garage.sqft
-            ? `Yes (${Math.round(parsed.garage.sqft).toLocaleString()} sqft)`
-            : "Yes";
-        lines.push(`Garage: ${garageText}`);
-    }
-
-    if (parsed.foundation_type) {
-        lines.push(`Foundation Type: ${parsed.foundation_type}`);
-    }
-
-    if (parsed.roof_type) {
-        lines.push(`Roof Type: ${parsed.roof_type}`);
-    }
-
-    if (parsed.materials_hint) {
-        lines.push(`Materials Hint: ${parsed.materials_hint}`);
-    }
-
-    if (parsed.location_data && parsed.location_data.address) {
-        lines.push(`Address: ${parsed.location_data.address}`);
-    } else if (parsed.location_data && parsed.location_data.city) {
-        lines.push(`City: ${parsed.location_data.city}`);
-    }
-
-    if (parsed.outdoor_features && parsed.outdoor_features.length) {
-        lines.push(`Outdoor Features: ${parsed.outdoor_features.join(", ")}`);
-    }
-
-    if (parsed.structural_flags && parsed.structural_flags.length) {
-        lines.push(`Structural Flags: ${parsed.structural_flags.join(", ")}`);
-    }
-
-    if (parsed.site_constraints && parsed.site_constraints.length) {
-        lines.push(`Site Constraints: ${parsed.site_constraints.join(", ")}`);
-    }
-
-    if (parsed.mechanical_systems && parsed.mechanical_systems.length) {
-        lines.push(`Mechanical Systems: ${parsed.mechanical_systems.join(", ")}`);
-    }
-
-    if (parsed.scope_of_work && parsed.scope_of_work.length) {
-        lines.push(`Scope Clues: ${parsed.scope_of_work.join(", ")}`);
-    }
-
-    if (parsed.complexity_factors && parsed.complexity_factors.length) {
-        lines.push(`Complexity Factors: ${parsed.complexity_factors.join(", ")}`);
-    }
-
-    if (parsed.risk_flags && parsed.risk_flags.length) {
-        lines.push(`Risk Flags: ${parsed.risk_flags.join(", ")}`);
-    }
-
-    if (parsed.notes) {
-        lines.push(`Notes: ${parsed.notes}`);
-    }
-
+function displayPlanResult(data, name) {
+    const file = byId("file").files[0];
+    const differentPlan = planName && !sameFile(planFile, file);
     renderPlanReport(data);
-
-    if (data.parsed) {
-		autofillEstimatorFromPlan(data.parsed);
-
-		document.getElementById("planStatus").innerText =
-			"Plan analyzed. Estimator fields filled. Add budget/timeline, then click Analyze Project.";
-	}
+    if (differentPlan) {
+        byId("budget").value = "";
+        byId("timeline").value = "";
+    }
+    planName = name;
+    planFile = file || null;
+    byId("planLabel").textContent = "Plan analysis · " + name;
+    selectReport("plan");
+    statusText("planStatus", "Plan ready. Review the project details, then choose Analyze Project for costs.");
 }
+
+try {
+    const id = sessionStorage.getItem(jobKey);
+    if (id) {
+        rememberJob(id);
+        statusText("planStatus", "A previous plan job may still be running. Retry its status check before uploading again.");
+    }
+} catch { /* Storage is optional. */ }
 
 function renderPlanReport(data) {
     const report = buildDetailedPlanReport(data);
@@ -483,8 +490,7 @@ function renderPlanReport(data) {
     const mainReport = parts[0];
     const debugParts = parts.length > 1 ? parts[1].split("[PAGE_INSIGHTS_END]") : [];
     const pageInsights = debugParts.join("\n").trim();
-    const result = document.getElementById("result");
-    result.replaceChildren();
+    const result = document.createDocumentFragment();
     const main = document.createElement("pre");
     main.textContent = mainReport;
     result.appendChild(main);
@@ -505,6 +511,8 @@ function renderPlanReport(data) {
         });
         result.append(button, container);
     }
+    autofillEstimatorFromPlan(data.parsed);
+    byId("planResult").replaceChildren(result);
 }
 
 function formatAreaNumber(value) {
@@ -629,7 +637,8 @@ function buildMissingInfo(parsed) {
     }
 
     if (!area.deck_sqft && hasText(scope, "deck")) {
-        const exteriorEvidence = ((parsed.quantity_data || {}).raw_measurements || []).some(item =>
+        const q = parsed.quantity_data || {};
+        const exteriorEvidence = (q.area_measurements || q.raw_measurements || []).some(item =>
             item.category === "area" && /\b(deck|patio|porch)\b/i.test(
                 (item.label || "") + " " + ((item.context || {}).text || "")
             )
@@ -676,8 +685,8 @@ function buildDetailedPlanReport(data){
 
     lines.push("DETAILED PLAN ANALYSIS");
     lines.push("======================");
-    lines.push("Report 2.1 | Analyzer " + (parsed.analyzer_version || "version unavailable"));
-    if (parsed.analyzer_version !== "2.1") {
+    lines.push("Report 2.2 | Analyzer " + (parsed.analyzer_version || "version unavailable"));
+    if (parsed.analyzer_version !== "2.2") {
         lines.push("Version mismatch. Check the backend deployment and start a new analysis.");
     }
     const modes = parsed.analysis_modes || {};
@@ -1200,10 +1209,10 @@ function buildDetailedPlanReport(data){
 	
 	lines.push("[PAGE_INSIGHTS_START]");
     const evidenceQuantity = parsed.quantity_data || {};
-    const rawMeasurements = evidenceQuantity.raw_measurements || [];
+    const rawMeasurements = evidenceQuantity.area_measurements || evidenceQuantity.raw_measurements || [];
     if (evidenceQuantity.evidence_version) {
         lines.push("MEASUREMENT EVIDENCE");
-        lines.push(`Raw readings retained: ${rawMeasurements.length}`);
+        lines.push(`Raw readings retained: ${evidenceQuantity.raw_measurement_count ?? rawMeasurements.length}`);
         lines.push(`Raw area readings: ${rawMeasurements.filter(item => item.category === "area").length}`);
         lines.push("Area source records (including existing, uncertain and regulatory readings):");
         rawMeasurements.filter(item => item.category === "area").forEach(item => {
@@ -1387,17 +1396,6 @@ function detectScopeFromPlan(parsed){
 function autofillEstimatorFromPlan(parsed){
     const detectedScope = detectScopeFromPlan(parsed);
 
-    document.getElementById("project").value = parsed.project_type || "";
-    document.getElementById("scope").value = detectedScope;
-
-    document.getElementById("size").value = parsed.estimated_size_sqft
-        ? Math.round(parsed.estimated_size_sqft) + " sqft"
-        : "";
-
-    document.getElementById("materials").value = parsed.materials_hint || "";
-
-    document.getElementById("city").value = (parsed.location_data || {}).city || "";
-
     const descriptionParts = [];
 
     if (parsed.scope_of_work && parsed.scope_of_work.length) {
@@ -1412,47 +1410,14 @@ function autofillEstimatorFromPlan(parsed){
         descriptionParts.push("Risks: " + parsed.risk_flags.join(", "));
     }
 
-    document.getElementById("description").value = descriptionParts.join("\n");
+    byId("project").value = parsed.project_type || "";
+    byId("scope").value = detectedScope;
+    byId("size").value = parsed.estimated_size_sqft ? Math.round(parsed.estimated_size_sqft) + " sqft" : "";
+    byId("materials").value = parsed.materials_hint || "";
+    byId("city").value = (parsed.location_data || {}).city || "";
+    byId("description").value = descriptionParts.join("\n");
 }
 
-async function runEstimatorFromPlan(parsed){
-
-    const payload = {
-        project: parsed.project_type || "",
-        scope: detectScopeFromPlan(parsed), // default for now
-        size: parsed.estimated_size_sqft || "",
-        materials: parsed.materials_hint || "",
-        budget: "",
-        timeline: "",
-        city: (parsed.location_data && parsed.location_data.city) || "",
-        description: (parsed.complexity_factors || []).join(", ")
-    };
-
-    console.log("AUTO ESTIMATOR PAYLOAD:", payload);
-
-    try {
-        const res = await fetch(BASE_URL + "/analyze", {
-            method: "POST",
-            headers: {"Content-Type":"application/json"},
-            body: JSON.stringify(payload)
-        });
-
-        const result = await res.json();
-
-        const d = result.data;
-
-        document.getElementById("cost").innerText = formatMoney(d.total_cost);
-        document.getElementById("bid").innerText = formatMoney(d.recommended_bid);
-        document.getElementById("score").innerText = d.lead_score + "/10";
-
-        document.getElementById("decision").innerHTML =
-            `<span class="${d.decision_color}">${d.decision}</span>`;
-
-    } catch(err){
-        console.error("AUTO ESTIMATE ERROR:", err);
-    }
-}
 </script>
-
 </body>
 </html>
