@@ -1,12 +1,11 @@
-import uuid
+import gzip
+import io
+import json
 import threading
+import time
 import traceback
+import uuid
 from collections import Counter
-
-try:
-    import fitz
-except ImportError:
-    fitz = None
 
 from plan_engine import (
     analyze_schedule, apply_sheet_facts, classify_plan_page, iter_pdf_sheets, sheet_title_type,
@@ -16,9 +15,16 @@ from plan_engine import (
     analyze_image_with_ai,
     merge_plan_data,
     render_pdf_page_to_png,
+    get_pdf_page_count,
+    extract_page_text,  # Re-export the existing helper for older callers.
+    release_pdf_cache,
 )
 
+JOB_VERSION = "2.2"
 PLAN_JOBS = {}
+_JOB_LOCK = threading.Lock()
+_FINISHED_TTL = 3600
+_MAX_FINISHED = 8
 MAX_MVP_PAGES = 100
 BATCH_SIZE = 5
 
@@ -140,11 +146,22 @@ def vote_global_facts(page_results):
 
     return final_facts, confidence
 
+
+def _prune_finished():
+    """Called under _JOB_LOCK. A queued or running job must never be evicted."""
+    now = time.monotonic()
+    finished = sorted((job["_finished"], key) for key, job in PLAN_JOBS.items()
+                      if "_finished" in job)
+    for i, (stamp, key) in enumerate(finished):
+        if now - stamp >= _FINISHED_TTL or i < len(finished) - _MAX_FINISHED:
+            del PLAN_JOBS[key]
+
+
 def create_plan_job(filename):
     job_id = str(uuid.uuid4())
-
-    PLAN_JOBS[job_id] = {
+    job = {
         "job_id": job_id,
+        "job_version": JOB_VERSION,
         "filename": filename,
         "status": "queued",
         "progress": 0,
@@ -155,42 +172,61 @@ def create_plan_job(filename):
         "current_page": None,
         "current_step": "queued",
         "pages_target": 0,
-        
     }
-
+    with _JOB_LOCK:
+        _prune_finished()
+        PLAN_JOBS[job_id] = job
     return job_id
 
 
-def get_plan_job(job_id):
-    return PLAN_JOBS.get(job_id)
+def report_view(result):
+    """Only the dashboard opts into this projection. Keep the original evidence intact."""
+    parsed = dict(result.get("parsed") or {})
+    if isinstance(parsed.get("quantity_data"), dict):
+        quantity = dict(parsed["quantity_data"])
+        records = quantity.pop("raw_measurements", None)
+        if isinstance(records, list):
+            quantity["raw_measurement_count"] = len(records)
+            quantity["area_measurements"] = [
+                row for row in records if isinstance(row, dict) and row.get("category") == "area"
+            ]
+        quantity.pop("raw_extraction_pages", None)
+        quantity.pop("raw_extractions", None)
+        parsed["quantity_data"] = quantity
+    report = {key: result[key] for key in ("mode", "pages_requested", "pages_analyzed") if key in result}
+    return {**report, "parsed": parsed, "view": "report"}
 
 
-def get_pdf_page_count(file_bytes):
-    if not fitz:
-        return 0
+def _finish_job(job, result=None, error=None):
+    """Prepare both views before publishing completion. Only the report stays expanded."""
+    report, archive = None, None
+    if result is not None:
+        report = report_view(result)
+        buf = io.BytesIO()
+        with gzip.open(buf, "wt", encoding="utf-8", compresslevel=1) as out:
+            json.dump(result, out, separators=(",", ":"), allow_nan=False)
+        archive = buf.getvalue()
 
-    try:
-        doc = fitz.open(stream=file_bytes, filetype="pdf")
-        return len(doc)
-    except Exception:
-        return 0
+    status = "complete" if report is not None else "failed"
+    with _JOB_LOCK:
+        job.update(status=status, current_step=status, current_page=None, progress=100,
+                   result=report, error=error, _archive=archive, _finished=time.monotonic())
+        _prune_finished()
 
 
-def extract_page_text(file_bytes, page_index):
-    if not fitz:
-        return ""
+def get_plan_job(job_id, view="full"):
+    """Return a snapshot. Existing API clients still receive all pages and raw readings."""
+    with _JOB_LOCK:
+        _prune_finished()
+        job = PLAN_JOBS.get(job_id)
+        if job is None:
+            return None
+        snapshot = {key: value for key, value in job.items() if not key.startswith("_")}
+        archive = job.get("_archive")
+    if archive is not None and view != "report":
+        snapshot["result"] = json.loads(gzip.decompress(archive))
+    return snapshot
 
-    try:
-        doc = fitz.open(stream=file_bytes, filetype="pdf")
-
-        if page_index >= len(doc):
-            return ""
-
-        page = doc[page_index]
-        return page.get_text() or ""
-
-    except Exception:
-        return ""
 
 def build_contractor_plan_summary(parsed):
     summary = []
@@ -1169,25 +1205,21 @@ def add_image_evidence(parsed, pre_data, sheet_info, page_number):
 
 
 def process_plan_job(job_id, client, file_bytes, filename):
-    job = PLAN_JOBS[job_id]
+    with _JOB_LOCK:
+        job = PLAN_JOBS[job_id]
 
     try:
-        job["status"] = "processing"
-        job["progress"] = 5
+        job.update(status="processing", progress=0, current_step="checking PDF")
 
         if not filename.lower().endswith(".pdf"):
-            job["status"] = "failed"
-            job["progress"] = 100
-            job["error"] = "Background plan jobs currently support PDF files only."
+            _finish_job(job, error="Background plan jobs currently support PDF files only.")
             return
 
-        total_pages = get_pdf_page_count(file_bytes)
+        total_pages = get_pdf_page_count(file_bytes) or 0
         job["total_pages"] = total_pages
 
         if total_pages <= 0:
-            job["status"] = "failed"
-            job["progress"] = 100
-            job["error"] = "Could not read PDF page count."
+            _finish_job(job, error="Could not read PDF page count.")
             return
 
         pages_to_process = min(total_pages, MAX_MVP_PAGES)
@@ -1339,29 +1371,27 @@ def process_plan_job(job_id, client, file_bytes, filename):
             job["pages_processed"] = page_number
             job["progress"] = int((page_number / pages_to_process) * 90)
 
+        job.update(progress=92, current_step="checking measurements across sheets")
         final_result = merge_page_results(page_results)
         from evidence_engine import compact_page_evidence
         page_results = compact_page_evidence(page_results)
 
-        job["progress"] = 100
-        job["current_step"] = "complete"
-        job["current_page"] = None
-        job["result"] = {
+        job.update(progress=97, current_step="preparing report")
+        _finish_job(job, result={
             "mode": "background_pdf_mvp",
             "pages_requested": total_pages,
             "pages_analyzed": pages_to_process,
             "parsed": final_result,
             "page_results": page_results
-        }
-        job["status"] = "complete"
+        })
 
     except Exception as e:
-        print("Background plan job error:", e)
+        print("Background plan job error:", job_id, type(e).__name__)
         traceback.print_exc()
 
-        job["status"] = "failed"
-        job["progress"] = 100
-        job["error"] = str(e)
+        _finish_job(job, error="The server could not finish the plan. Check the server log for this job.")
+    finally:
+        release_pdf_cache()
 
 
 def start_plan_job(job_id, client, file_bytes, filename):
