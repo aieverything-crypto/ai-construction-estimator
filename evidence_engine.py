@@ -7,17 +7,18 @@ This module makes no API calls and contains no project-specific quantities.
 
 from collections import defaultdict
 from copy import deepcopy
+from decimal import Decimal, ROUND_HALF_UP
 from fractions import Fraction
 from hashlib import sha256
 import math
 import re
 
 
-EVIDENCE_VERSION = 1
+EVIDENCE_VERSION = 2
 _MEASUREMENT = re.compile(
     r"(?<![\w./])(?P<number>\d[\d,]*(?:\.\d+)?(?:\s+\d+/\d+)?|\d+/\d+|\.\d+)"
-    r"\s*(?P<unit>sq\.?\s*ft\.?|square\s+feet|sqft|sf|ft²|"
-    r"sq\.?\s*m\.?|square\s+met(?:er|re)s|sqm|m²|"
+    r"\s*(?P<unit>sq\.?\s*ft\.?|square\s+feet|sqft|s\.?f\.?|ft²|ft2|"
+    r"sq\.?\s*m\.?|square\s+met(?:er|re)s|sqm|m²|m2|"
     r"linear\s+feet|l\.?f\.?|feet|foot|ft|inches|inch|in|"
     r"cu\.?\s*yd\.?|cubic\s+yards|cy|amps?|amperes?|tons?|kw|[\"′″'])"
     r"(?![A-Za-z0-9_])", re.IGNORECASE,
@@ -38,7 +39,7 @@ _LEVELS = (
     ("basement", r"\bbasement\b"),
     ("third", r"\b(?:third|3rd)\s+(?:floor|level)\b"),
 )
-_PAGE_WEIGHTS = {"cover_sheet": 5, "floor_plan": 4, "site_civil": 3, "roof_plan": 3,
+_PAGE_WEIGHTS = {"cover_sheet": 5, "project_data": 5, "floor_plan": 4, "site_civil": 3, "roof_plan": 3,
                  "details": 1, "foundation": 1, "structural": 1}
 
 
@@ -53,9 +54,9 @@ def _number(text):
 
 def _unit(text):
     unit = re.sub(r"[\s.]", "", text.lower())
-    if unit in {"sf", "sqft", "squarefeet", "ft²"}:
+    if unit in {"sf", "sqft", "squarefeet", "ft²", "ft2"}:
         return "area", "sqft", 1.0
-    if unit in {"sqm", "squaremeters", "squaremetres", "m²"}:
+    if unit in {"sqm", "squaremeters", "squaremetres", "m²", "m2"}:
         return "area", "sqft", 10.76391041671
     if unit in {"lf", "linearfeet", "feet", "foot", "ft", "'", "′"}:
         return "length", "ft", 1.0
@@ -103,6 +104,11 @@ def _meaning(label):
     if _NARRATIVE.search(text):
         role = "reference_note"
     level = next((name for name, pattern in _LEVELS if re.search(pattern, low)), None)
+    if level is None:
+        numbered = re.search(r"\b(?:level|floor)\s*#?\s*(\d{1,3})\b|\b(\d{1,3})(?:st|nd|rd|th) (?:level|floor)\b", low)
+        if numbered:
+            number = int(numbered[1] or numbered[2])
+            level = {1: "first", 2: "second", 3: "third"}.get(number, str(number))
     entity_match = _ENTITY.search(text)
     entity = entity_match.group(0).lower() if entity_match else None
     # "Building area" / "unit area" are labels, not named buildings or units.
@@ -127,6 +133,8 @@ def _meaning(label):
         quantity_type, scope = "garage_area", "garage"
     elif re.search(r"\blot\s+area\b", low):
         quantity_type, scope = "lot_area", "site"
+    elif re.search(r"\b(?:front|rear|side|main) entry(?: area)?$", low):
+        quantity_type, scope = "entry_area", "exterior"
     elif "area" in low and level:
         quantity_type, scope = f"{level}_level_{basis}_area", "floor"
     elif re.search(r"\b(?:porch|patio|deck)\b", low):
@@ -139,8 +147,9 @@ def _meaning(label):
         quantity_type, scope = "conditioned_area", "project"
     elif basis == "living" and "area" in low:
         quantity_type, scope = "living_area", "project"
-    elif re.search(r"\bgross\s+floor\s+area\b", low):
+    elif re.search(r"\b(?:gross\s+floor\s+area|gfa)\b", low):
         quantity_type, scope = "gross_floor_area", "project"
+        basis = "gross"
     elif re.search(r"\btotal\s+building\s+area\b", low):
         quantity_type, scope = "total_building_area", "project"
     elif role == "regulatory_limit" and "floor area" in low:
@@ -221,7 +230,203 @@ def _area_label(lines, index, before, after, match_count):
     return direct, "unclassified", [index]
 
 
-def capture_measurements(text, page_number=None, page_type="unknown", sheet=None, sheet_title=None):
+# Use page coordinates for columns and room stamps. Never sort the source
+# text in place: its offsets and IDs are the audit trail used by the client.
+_ROOM_TAG = re.compile(
+    r"(?:(?:guest|primary|master|full|half|common|attached|detached|[0-9]+[ -]car) )?"
+    r"(?:garage|bed(?:room)?|bath(?:room)?|kitchen|living|dining|closet|laundry|"
+    r"hall(?:way)?|entry|office|pantry|mudroom|powder)(?: room)?(?: #?\d+)?", re.I,
+)
+_PHASE_HEADER = re.compile(r"(?:existing|proposed|new|demo(?:lition)?|to remain|\([en]\))", re.I)
+_OUTDOOR = re.compile(r"\b(?:deck|porch|patio|entry|terrace)s?\b", re.I)
+_VENT = re.compile(r"\b(?:flood (?:gate|vent)|vent(?:ilation|ing)? (?:area|calc|type)|flood opening)", re.I)
+
+
+def _mid_x(line):
+    return (line["bbox"][0] + line["bbox"][2]) / 2
+
+
+def _mid_y(line):
+    return (line["bbox"][1] + line["bbox"][3]) / 2
+
+
+def _room_above(cell, nearby, scale):
+    above = sorted((line for line in nearby
+                    if 0 < _mid_y(cell) - _mid_y(line) < 5 * scale
+                    and abs(_mid_x(line) - _mid_x(cell)) < 1.15 * scale),
+                   key=_mid_y, reverse=True)
+    if not above:
+        return None
+    room_id = None
+    if re.fullmatch(r"[A-Za-z]?\d{1,5}[A-Za-z]?", above[0]["text"]):
+        room_id = above.pop(0)
+    if not above or not _ROOM_TAG.fullmatch(above[0]["text"]):
+        return None
+    tag = above[0]
+    if not room_id and _mid_y(cell) - _mid_y(tag) > 2.2 * scale:
+        return None
+    label = [tag]
+    if len(above) > 1 and re.fullmatch(r"PRIMARY|GUEST|MASTER|HALF|FULL", above[1]["text"], re.I):
+        label.insert(0, above[1])
+    return label, room_id
+
+
+def _set_area_label(item, label, association, sources):
+    phase, action = classify_phase(label)
+    item.update(_meaning(label), label=label, phase=phase, work_action=action)
+    item["confidence"] = {"label_association": association, "phase_explicit": phase != "unknown"}
+    item["source"]["label_lines"] = sorted({line["line"] for line in sources})
+    item["source"]["label_boxes"] = [list(line["bbox"]) for line in sources]
+    item["source"]["extraction_mode"] = "pdf_layout"
+    item["review_reasons"] = [] if phase != "unknown" else ["phase not stated"]
+    item["eligible_for_resolution"] = (
+        item["role"] == "measurement" and item["quantity_type"] != "unknown_area" and item["value"] > 0
+    )
+
+
+def _table_label(cell, nearby, scale):
+    """Find one aligned label and, when clear, its row or column heading."""
+    x = cell["bbox"][0]
+    left = sorted((line for line in nearby
+                   if abs(_mid_y(line) - _mid_y(cell)) < .48 * scale
+                   and 0 <= x - line["bbox"][2] <= 32 * scale and re.search("[a-z]", line["text"], re.I)),
+                  key=lambda line: -line["bbox"][2])
+    if not left:
+        return None
+    column = [line for line in nearby if _PHASE_HEADER.fullmatch(line["text"])
+              and abs(_mid_x(line) - _mid_x(cell)) < max(1.5 * scale, (line["bbox"][2] - line["bbox"][0]) / 2)
+              and .5 * scale < _mid_y(cell) - _mid_y(line) < 8 * scale]
+    if len(column) == 1:
+        # Other phase columns may lie between the label and this cell.
+        left = [line for line in left if not _bare_measurement(line["text"])]
+        if not left:
+            return None
+    first = left[0]
+    above = sorted((line for line in nearby if .5 * scale < _mid_y(cell) - _mid_y(line) <= 7 * scale
+                    and abs(line["bbox"][0] - first["bbox"][0]) <= 2 * scale),
+                   key=_mid_y, reverse=True)
+    label = first["text"].strip(" :=-–")
+    # Phase above a numeric column, or phase in the first column of its own row.
+    if _PHASE_HEADER.fullmatch(label) or re.match(r"^existing \(", label, re.I):
+        for line in above:
+            if _MEASUREMENT.search(line["text"]) or classify_phase(line["text"])[0] != "unknown":
+                continue
+            if _meaning(line["text"])["quantity_type"] != "unknown_area":
+                return line["text"] + " " + label, [line, first]
+            break
+        return None
+    if _OUTDOOR.search(label) or label.upper() in {"TOTAL", "SUBTOTAL"}:
+        for line in above:
+            heading = line["text"]
+            if _OUTDOOR.search(heading) and re.search(r"\bareas?\b", heading, re.I) and not _MEASUREMENT.search(heading):
+                phase = classify_phase(heading)[0]
+                if label.upper() in {"TOTAL", "SUBTOTAL"}:
+                    if _meaning(heading)["quantity_type"] != "exterior_combined_area":
+                        return None
+                    return heading.strip(":") + " " + label, [line, first]
+                if phase != "unknown" and classify_phase(label)[0] == "unknown":
+                    return phase.upper() + " " + label, [line, first]
+                break
+            if not _OUTDOOR.search(heading) and heading.strip("- ") and not _MEASUREMENT.search(heading):
+                break
+    if _meaning(label)["quantity_type"] == "unknown_area" or _MEASUREMENT.search(label):
+        return None
+    if len(column) == 1 and classify_phase(label)[0] == "unknown":
+        return column[0]["text"] + " " + label, [column[0], first]
+    return label, [first]
+
+
+def _layout_area(item, layout):
+    index = item["source"]["line"] - 1
+    if index >= len(layout):
+        return
+    cell = layout[index]
+    if item["raw_text"] not in cell["text"] or not cell["horizontal"]:
+        return
+    item["source"]["bounding_box"] = list(cell["bbox"])
+    scale = max(cell["size"], 1)
+    # Work in local font heights, independent of sheet size or render DPI.
+    nearby = [line for line in layout if line["horizontal"] and line["text"]
+              and abs(_mid_y(line) - _mid_y(cell)) < 10 * scale
+              and abs(_mid_x(line) - _mid_x(cell)) < 50 * scale]
+    if item.get("verified_addends"):
+        return
+    if _bare_measurement(cell["text"]) and len(list(_MEASUREMENT.finditer(cell["text"]))) == 1:
+        if "signed or attached-dash value needs review" in item["review_reasons"]:
+            return
+        room = _room_above(cell, nearby, scale)
+        if room and (room[1] or item["source"]["page_type"] in {"floor_plan", "sections", "stairs"}):
+            tags, room_id = room
+            name = " ".join(line["text"] for line in tags)
+            _set_area_label(item, name, "room_tag", tags + ([room_id] if room_id else []))
+            item["room_number"] = room_id["text"] if room_id else None
+            if item["quantity_type"] != "garage_area":
+                item["quantity_type"] = "room_area"
+            item.update(role="room_tag", basis="room_tag", scope="room", eligible_for_resolution=False)
+            item["review_reasons"] = ["individual room tag"]
+            return
+        row = _table_label(cell, nearby, scale)
+        if row and (not item["eligible_for_resolution"] or classify_phase(row[0])[0] != "unknown"
+                    or item["phase"] == "unknown"):
+            _set_area_label(item, row[0], "table_row", row[1])
+    if item["quantity_type"] == "garage_area" and item["role"] == "measurement":
+        related = [line for line in nearby if abs(line["bbox"][0] - cell["bbox"][0]) <= scale * 2
+                   and abs(_mid_y(line) - _mid_y(cell)) <= 3.5 * scale and _VENT.search(line["text"])]
+        if related and not re.search(r"\b(?:floor|conditioned|gross)\b", item["label"], re.I):
+            item["source"]["purpose_lines"] = [line["line"] for line in related]
+            item.update(role="vent_calculation", basis="vent_calculation", eligible_for_resolution=False)
+            item["review_reasons"] = ["area used in vent calculation"]
+
+
+def _gross_equation(item, lines):
+    """Recognize a labeled addition with an explicit result and check the math."""
+    pos = item["source"]["line"] - 1
+    if pos < 2 or not _bare_measurement(lines[pos]["text"]):
+        return
+    title, expression = [line["text"].strip() for line in lines[pos-2:pos]]
+    if not re.fullmatch(r"(?:(?:proposed|existing|new|total) )?gross floor area[:= ]*", title, re.I):
+        return
+    formula = re.sub(r"\([^()]*\)", "", expression).strip("= ")
+    parts = formula.split("+")
+    if len(parts) < 2 or not all(re.fullmatch(r"\s*[\d,]+(?:\.\d+)?\s*", part) for part in parts):
+        return
+    operands = [_number(part) for part in parts]
+    if None in operands or abs(sum(operands) - _number(item["raw_value"])) > .005:
+        return
+    item.update(_meaning(title), label=title, eligible_for_resolution=item["value"] > 0)
+    item["phase"], item["work_action"] = classify_phase(title)
+    item["source"]["label_lines"] = [pos-1, pos]
+    item["confidence"] = {"label_association": "checked_equation", "phase_explicit": item["phase"] != "unknown"}
+    item["verified_addends"] = operands
+    item["review_reasons"] = [] if item["phase"] != "unknown" else ["phase not stated"]
+
+
+def _contextualize_area(item, lines, layout):
+    if item["confidence"]["label_association"] == "ambiguous_range":
+        return
+    _gross_equation(item, lines)
+    if layout:
+        _layout_area(item, layout)
+    if item["source"]["page_type"] in {"general_notes", "green_building", "approvals"}:
+        item.update(role="reference_note", eligible_for_resolution=False)
+        item["review_reasons"] = ["reference sheet"]
+        return
+    if item["quantity_type"] == "garage_area" and item["role"] == "measurement":
+        number = re.search(r"\bgarage\s+(?:no\.?\s*|#\s*)?(\d+[a-z]?)\b(?![ -]*car\b)", item["label"], re.I)
+        if number:
+            item["entity"] = "garage " + number[1]
+        if _VENT.search(item["label"]) or (not layout and _VENT.search(item["context"]["text"])
+                                           and not re.search(r"\bfloor\b", item["label"], re.I)):
+            item.update(role="vent_calculation", basis="vent_calculation", eligible_for_resolution=False)
+            item["review_reasons"] = ["area used in vent calculation"]
+        elif re.search(r"\b(?:slab|paving|opening|door|roof|wall)\b", item["label"], re.I):
+            item.update(role="component_area", eligible_for_resolution=False)
+            item["review_reasons"] = ["component measurement"]
+        elif item["basis"] == "unspecified" and re.search(r"\bfloor\b", item["label"], re.I):
+            item["basis"] = "floor_area"
+
+
+def capture_measurements(text, page_number=None, page_type="unknown", sheet=None, sheet_title=None, layout=None):
     """Keep all supported explicit-unit readings, even without a usable label."""
     text = text or ""
     lines, offset = [], 0
@@ -244,6 +449,8 @@ def capture_measurements(text, page_number=None, page_type="unknown", sheet=None
             if category == "area":
                 label, association, label_lines = _area_label(lines, index, before, after, len(matches))
                 meaning = _meaning(label)
+                if re.match(r"^\s*\(?(?:max(?:imum)?|min(?:imum)?|allowed|allowable|permissible)\b", after, re.I):
+                    meaning["role"] = "regulatory_limit"
                 if re.search(r"\d[\d,.]*\s*(?:-|to|through|/)\s*$", before, re.I):
                     association = "ambiguous_range"
             else:
@@ -251,9 +458,12 @@ def capture_measurements(text, page_number=None, page_type="unknown", sheet=None
                 meaning = {"quantity_type": "unclassified_measurement", "scope": "unknown",
                            "basis": "unspecified", "level": None, "entity": None, "role": "measurement"}
             phase, action = classify_phase(label)
-            if phase == "unknown" and len(matches) == 1:
-                # An explicit suffix belongs to this single reading, not its neighbours.
-                phase, action = classify_phase(after)
+            if len(matches) == 1:
+                suffix_phase, suffix_action = classify_phase(after)
+                if phase == "unknown":
+                    phase = suffix_phase
+                if suffix_action != "unknown":
+                    action = suffix_action
             start = line["offset"] + match.start()
             end = line["offset"] + match.end()
             context_start = max(0, min(label_lines) - 1)
@@ -300,6 +510,22 @@ def capture_measurements(text, page_number=None, page_type="unknown", sheet=None
                             "line_end": lines[context_end - 1]["number"],
                             "label_lines": [lines[j]["number"] for j in sorted(set(label_lines))]},
             })
+            if category == "area":
+                _contextualize_area(measurements[-1], lines, layout)
+    # Link a proposed/approved sum only to the exact component values on the
+    # same sheet. Matching a project-wide total alone cannot establish phase.
+    for total in measurements:
+        if not total.get("verified_addends") or total["phase"] not in {"proposed", "new"}:
+            continue
+        floors = [m for m in measurements if m["scope"] == "floor" and m["basis"] == "gross"
+                  and m["eligible_for_resolution"] and m["phase"] == "unknown"
+                  and _unit(m["raw_unit"])[2] == _unit(total["raw_unit"])[2]]
+        if (len({m["level"] for m in floors}) == len(floors)
+                and sorted(_number(m["raw_value"]) for m in floors) == sorted(total["verified_addends"])):
+            for floor in floors:
+                floor["phase"] = total["phase"]
+                floor["confidence"]["phase_source"] = total["id"]
+                floor["review_reasons"] = [s for s in floor["review_reasons"] if s != "phase not stated"]
     return measurements
 
 
@@ -311,7 +537,58 @@ def _phase_group(candidate):
 
 def _score(candidate):
     association = candidate["confidence"]["label_association"]
-    return (10 if association == "same_line" else 7) + _PAGE_WEIGHTS.get(candidate["source"]["page_type"], 0)
+    if candidate["source"].get("extraction_mode") == "image_transcription":
+        return 1
+    weight = {"same_line": 10, "table_row": 10, "checked_equation": 11}.get(association, 7)
+    return weight + _PAGE_WEIGHTS.get(candidate["source"]["page_type"], 0)
+
+
+def _same_reading(a, b):
+    if a["value"] == b["value"]:
+        return True
+    # Only reconcile a printed rounded project total against a checked sum.
+    if a["quantity_type"] != "gross_floor_area" or not (a.get("verified_addends") or b.get("verified_addends")):
+        return False
+    precise, other = (a, b) if a.get("verified_addends") else (b, a)
+    if not other["value"].is_integer() or "." in other["raw_value"]:
+        return False
+    if _unit(precise["raw_unit"])[2] != 1 or _unit(other["raw_unit"])[2] != 1:
+        return False
+    return int(Decimal(str(precise["value"])).quantize(Decimal(1), rounding=ROUND_HALF_UP)) == other["value"]
+
+
+def _garage_purpose(item):
+    if item["work_action"] == "demolition" or item["phase"] == "demolition":
+        return "existing / demolition"
+    if item["phase"] == "existing":
+        return "existing"
+    return {"room_tag": "room tag", "vent_calculation": "vent calculation",
+            "unconditioned": "non-conditioned area", "conditioned": "conditioned area",
+            "gross": "gross garage area", "floor_area": "garage floor area"}.get(item["basis"], "garage area")
+
+
+def _garage_readings(measurements, winner):
+    groups = {}
+    for item in measurements:
+        if item["quantity_type"] != "garage_area" or item["role"] not in {"measurement", "room_tag", "vent_calculation"}:
+            continue
+        if not item["eligible_for_resolution"] and item["role"] == "measurement":
+            continue
+        purpose = _garage_purpose(item)
+        key = ("existing" if item["phase"] == "existing" else purpose, item["value"],
+               item["phase"], item.get("entity"), item.get("room_number"))
+        group = groups.setdefault(key, {
+            "purpose": purpose, "value": item["value"], "phase": item["phase"],
+            "room_number": item.get("room_number"), "entity": item.get("entity"),
+            "selected": False, "sources": [],
+        })
+        if winner and item["id"] == winner["id"]:
+            group["selected"] = True
+        if item["work_action"] == "demolition":
+            group["purpose"] = "existing / demolition"
+        group["sources"].append({"id": item["id"], "page": item["source"]["page"], "sheet": item["source"]["sheet"]})
+    return sorted(groups.values(), key=lambda row: (not row["selected"], row["phase"] in {"existing", "demolition"}))
+
 
 
 def resolve_area_evidence(measurements):
@@ -332,7 +609,7 @@ def resolve_area_evidence(measurements):
             return _score(item) + min(6, 2 * max(0, len(pages[item["value"]]) - 1))
         ordered = sorted(group, key=lambda item: (-rank(item), str(item["source"]["page"]), item["id"]))
         winner = ordered[0]
-        conflicts = [item for item in ordered if item["value"] != winner["value"]]
+        conflicts = [item for item in ordered if not _same_reading(item, winner)]
         resolved_groups.append({
             "quantity_type": key[0], "scope": key[1], "basis": key[2], "level": key[3],
             "entity": key[4], "phase_group": key[5], "value": winner["value"], "unit": "sqft",
@@ -345,7 +622,7 @@ def resolve_area_evidence(measurements):
     selected, notes = {}, []
     index = {item["id"]: item for item in measurements}
     target_types = {"gross_floor_area", "conditioned_area", "living_area", "total_building_area", "garage_area",
-                    "deck_area", "patio_area", "porch_area", "exterior_combined_area", "lot_area", "roof_area"}
+                    "deck_area", "patio_area", "porch_area", "entry_area", "exterior_combined_area", "lot_area", "roof_area"}
     target_types.update(group["quantity_type"] for group in resolved_groups if group["scope"] == "floor")
     for quantity_type in sorted(target_types):
         choices = [group for group in resolved_groups if group["quantity_type"] == quantity_type
@@ -359,19 +636,30 @@ def resolve_area_evidence(measurements):
             if choices:
                 notes.append(f"{quantity_type.replace('_', ' ').capitalize()}: existing/demolition evidence only; select the work phase before pricing.")
             continue
+        if quantity_type == "garage_area":
+            # Prefer an explicit overall area over level-specific or thermal subtotals.
+            overall = [g for g in pool if not g["level"] and g["basis"] in {"floor_area", "gross", "unspecified"}]
+            pool = overall or pool
         best = max(pool, key=lambda group: group["score"])
         winner = deepcopy(index[best["winner"]])
-        # An unphased garage/floor reading may describe the proposed work. Keep
-        # its disagreement visible, without relabelling it as proposed.
-        comparable = planned + unknown
+        comparable = planned + unknown or pool
+        if quantity_type == "garage_area":
+            thermal = {"unconditioned", "conditioned"}
+            if best["basis"] in thermal:
+                comparable = [g for g in comparable if g["basis"] == best["basis"]]
+            else:
+                comparable = [g for g in comparable if g["basis"] not in thermal]
         all_ids = [eid for group in comparable for eid in group["evidence_ids"]]
-        conflicts = [index[eid] for eid in all_ids if index[eid]["value"] != winner["value"]]
+        conflicts = [index[eid] for eid in all_ids if not _same_reading(index[eid], winner)]
         phase_unknown = winner["phase"] == "unknown" and quantity_type != "lot_area"
-        requires_review = bool(conflicts) or phase_unknown or winner["source"]["page"] is None
+        partial = quantity_type == "garage_area" and (winner["level"] or winner["basis"] in {"conditioned", "unconditioned"})
+        transcribed = winner["source"].get("extraction_mode") == "image_transcription"
+        requires_review = bool(conflicts or phase_unknown or partial or transcribed or winner["source"]["page"] is None)
+        supporting = [index[eid] for eid in all_ids if _same_reading(index[eid], winner)]
         winner.update({
             "source_page": winner["source"]["page"], "page_type": winner["source"]["page_type"],
-            "supporting_occurrences": max(1, len(best["supporting_pages"])),
-            "supporting_sources": [index[eid] for eid in all_ids if index[eid]["value"] == winner["value"]],
+            "supporting_occurrences": max(1, len({item["source"]["page"] for item in supporting})),
+            "supporting_sources": supporting,
             "conflicts": conflicts, "score": best["score"],
             "requires_review": requires_review, "trusted_for_bid": not requires_review,
             "evidence_status": "conflicting" if conflicts else "found" if requires_review else "trusted",
@@ -384,6 +672,10 @@ def resolve_area_evidence(measurements):
                 for item in readings
             ))
             notes.append(f"{quantity_type.replace('_', ' ').capitalize()} needs review: {summary}. Check measurement basis and revision before pricing.")
+        elif transcribed:
+            notes.append(f"Verify {quantity_type.replace('_', ' ')} from the image on page {winner['source_page']}.")
+        elif partial:
+            notes.append("Garage area is a level or thermal subtotal. Verify the overall floor area before pricing.")
         elif phase_unknown:
             notes.append(f"{quantity_type.replace('_', ' ').capitalize()}: {winner['value']:g} SF on page {winner['source_page']}; existing/proposed status is not explicit.")
 
@@ -400,7 +692,28 @@ def resolve_area_evidence(measurements):
                 selected[alias] = deepcopy(candidates[0])
                 selected[alias]["alias_of"] = candidates[0]["quantity_type"]
                 break
-    return {"areas": selected, "area_groups": resolved_groups,
+    checks = []
+    for basis, total_key in (("gross", "gross_floor_area"), ("conditioned", "conditioned_area")):
+        total = selected.get(total_key)
+        floors = [v for k, v in selected.items() if k.endswith("_level_" + basis + "_area")]
+        if total and len(floors) >= 2 and not any(v["conflicts"] for v in [total] + floors):
+            if abs(sum(v["value"] for v in floors) - total["value"]) < .005:
+                checks.append({"basis": basis, "addends": [v["value"] for v in floors], "total": total["value"],
+                               "pages": sorted({v["source_page"] for v in floors + [total] if v["source_page"]})})
+    exterior = selected.get("exterior_combined_area")
+    parts = [selected[k] for k in ("entry_area", "deck_area", "patio_area", "porch_area") if k in selected]
+    if exterior and len(parts) >= 2 and all(v["source_page"] == exterior["source_page"] for v in parts):
+        if abs(sum(v["value"] for v in parts) - exterior["value"]) < .005:
+            checks.append({"basis": "exterior", "addends": [v["value"] for v in parts], "total": exterior["value"],
+                           "pages": [exterior["source_page"]]})
+        else:
+            exterior.update(requires_review=True, trusted_for_bid=False, evidence_status="conflicting")
+            notes.append("Exterior components differ from the combined area. Check for additional entries.")
+    garage_readings = _garage_readings(measurements, selected.get("garage_area"))
+    if "garage_area" not in selected and any(g["entity"] for g in garage_readings):
+        notes.append("Garage readings are specific to a building or room. Verify the overall area.")
+    return {"areas": selected, "area_groups": resolved_groups, "area_checks": checks,
+            "garage_readings": garage_readings,
             "review_notes": list(dict.fromkeys(notes)), "version": EVIDENCE_VERSION}
 
 
@@ -411,9 +724,9 @@ def collect_page_evidence(page_results):
         pre = page.get("pre_extracted") or {}
         parsed = page.get("parsed") or {}
         quantity = pre.get("quantity_data") if isinstance(pre, dict) else None
-        if not isinstance(quantity, dict) or quantity.get("evidence_version") != EVIDENCE_VERSION:
+        if not isinstance(quantity, dict) or quantity.get("evidence_version") not in (1, EVIDENCE_VERSION):
             quantity = parsed.get("quantity_data") if isinstance(parsed, dict) else None
-        if not isinstance(quantity, dict) or quantity.get("evidence_version") != EVIDENCE_VERSION:
+        if not isinstance(quantity, dict) or quantity.get("evidence_version") not in (1, EVIDENCE_VERSION):
             continue
         for item in quantity.get("raw_measurements") or []:
             if item["id"] not in seen:
@@ -459,6 +772,7 @@ def apply_area_evidence(parsed, measurements):
     mapping = {"total_sqft": "gross_floor_area", "conditioned_sqft": "conditioned_area",
                "first_floor_sqft": "first_floor_area", "second_floor_sqft": "second_floor_area",
                "garage_sqft": "garage_area", "deck_sqft": "deck_area", "patio_sqft": "patio_area",
+               "entry_sqft": "entry_area", "exterior_combined_sqft": "exterior_combined_area",
                "porch_sqft": "porch_area", "living_sqft": "living_area"}
     # Legacy regex/AI scalars have no phase or hierarchy. Do not allow them to
     # silently overwrite this evidence model, including when no winner exists.
@@ -467,7 +781,7 @@ def apply_area_evidence(parsed, measurements):
         area[field] = candidate["value"] if candidate else None
     result["area_breakdown"] = area
     garage = areas.get("garage_area")
-    result["garage"] = {"present": bool(garage) or any(item.get("quantity_type") == "garage_area" for item in measurements),
+    result["garage"] = {"present": bool(garage) or any(row["phase"] not in {"existing", "demolition"} for row in resolved["garage_readings"]),
                         "sqft": garage["value"] if garage else None}
     size = (areas.get("gross_floor_area") or areas.get("conditioned_area")
             or areas.get("living_area") or areas.get("total_building_area"))
