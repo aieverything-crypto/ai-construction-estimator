@@ -305,4 +305,3 @@ def build_review(client, data, inputs):
     if out[-1] == "## 7. Red Flags":
         out.append("Confirm exclusions, current vendor pricing and the latest drawing revisions.")
     return "\n".join(out).strip()
-
