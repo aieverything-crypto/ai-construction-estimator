@@ -20,7 +20,7 @@ from plan_engine import (
     release_pdf_cache,
 )
 
-JOB_VERSION = "2.2"
+JOB_VERSION = "2.3"
 PLAN_JOBS = {}
 _JOB_LOCK = threading.Lock()
 _FINISHED_TTL = 3600
@@ -88,7 +88,9 @@ def vote_global_facts(page_results):
                 "foundation_type", "roof_type", "materials_hint"
             }:
                 continue
-            value = normalize_vote_value(parsed.get(field))
+            raw_value = parsed.get(field)
+            value = (raw_value if field == "bathrooms" and isinstance(raw_value, float)
+                     else normalize_vote_value(raw_value))
             if field == "estimated_size_sqft" and value is not None:
                 try:
                     if float(value) < 500:
@@ -1071,6 +1073,12 @@ def merge_page_results(page_results):
         merged["plan_scores"]["estimate_confidence"] = "Incomplete schedule review"
         merged["plan_scores"]["estimate_confidence_score"] = None
 
+    elif (merged.get("quantity_review_notes") or any(p.get("visual_schedule") or
+            p.get("mode") in {"page_no_text", "page_image_error", "page_text_preextract_only"}
+            for p in page_results)):
+        merged["plan_scores"]["estimate_confidence"] = "Preliminary · verify exceptions and quantities"
+        merged["plan_scores"]["estimate_confidence_score"] = None
+
     sheet_types = {}
     page_insights = []
     for page in page_results:
@@ -1254,9 +1262,10 @@ def process_plan_job(job_id, client, file_bytes, filename):
                         rows = response.get("schedule_rows")
                         if isinstance(rows, list):
                             sheet_info["schedule_transcripts"] = list(dict.fromkeys(
-                                row.strip()[:300] for row in rows[:25]
+                                row.strip()[:300] for row in rows[:30]
                                 if isinstance(row, str) and any(ch.isdigit() for ch in row)))
-                            mode = "schedule_image"
+                            if sheet_info["schedule_transcripts"]:
+                                mode = "schedule_image"
                     except Exception as error:
                         raw = type(error).__name__
                 page_results.append({"page": page_number, "page_tags": page_tags,
@@ -1373,6 +1382,8 @@ def process_plan_job(job_id, client, file_bytes, filename):
 
         job.update(progress=92, current_step="checking measurements across sheets")
         final_result = merge_page_results(page_results)
+        if total_pages > pages_to_process:
+            final_result["plan_scores"].update(estimate_confidence="Partial set", estimate_confidence_score=None)
         from evidence_engine import compact_page_evidence
         page_results = compact_page_evidence(page_results)
 
