@@ -21,11 +21,12 @@ else:
     import fcntl
 
 
-VERSION = "2.3.2"
+VERSION = "2.3.3"
 TTL = 3600
 MAX_FINISHED = 8
 _LOG = logging.getLogger("aias.jobs")
 _ID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
+# Retain the compatible 2.3.2 checkpoint directory on existing mounted disks.
 _ROOT = Path(os.environ.get("AIAS_JOB_DIR") or tempfile.gettempdir()) / "aias-plan-jobs-v232"
 _cleaner_guard = threading.Lock()
 _cleaner_pid = None
@@ -138,7 +139,7 @@ def save_pdf(job_id, stream):
     return dest
 
 
-def save_page(job_id, page):
+def save_page(job_id, page, *, draft=False):
     # Avoid a duplicate of the evidence block in both the base and the merged copy.
     record = dict(page)
     parsed = dict(page.get("parsed") or {})
@@ -152,7 +153,36 @@ def save_page(job_id, page):
     if shared:
         parsed["quantity_data"] = qty
         record["parsed"] = parsed
-    _write(directory(job_id) / f"p{page['page']:05d}.gz", [record, shared])
+    folder = directory(job_id)
+    number = page["page"]
+    backup = folder / f"native{number:05d}.gz"
+    _write(backup if draft else folder / f"p{number:05d}.gz", [record, shared])
+    if not draft:
+        backup.unlink(missing_ok=True)
+
+
+def _read_page(path, number):
+    page, shared = _read(path)
+    if page.get("page") != number:
+        raise ValueError("Unexpected checkpoint sequence")
+    for key in shared:
+        page["parsed"]["quantity_data"][key] = page["pre_extracted"]["quantity_data"][key]
+    return page
+
+
+def native_page(job_id, number):
+    path = directory(job_id) / f"native{number:05d}.gz"
+    return _read_page(path, number) if path.is_file() else None
+
+
+def promote_native(job_id, number):
+    """Recover verified page text without decoding a large page in the web server."""
+    folder = directory(job_id)
+    backup = folder / f"native{number:05d}.gz"
+    if not backup.is_file():
+        return False
+    os.replace(backup, folder / f"p{number:05d}.gz")
+    return True
 
 
 def saved_count(job_id, target):
@@ -167,12 +197,7 @@ def saved_count(job_id, target):
 def iter_pages(job_id, target):
     for number in range(1, target + 1):
         path = directory(job_id) / f"p{number:05d}.gz"
-        page, shared = _read(path)
-        if page.get("page") != number:
-            raise ValueError("Unexpected checkpoint sequence")
-        for key in shared:
-            page["parsed"]["quantity_data"][key] = page["pre_extracted"]["quantity_data"][key]
-        yield page
+        yield _read_page(path, number)
 
 
 def _cleanup_inputs(folder):
