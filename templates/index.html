@@ -39,6 +39,10 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 #estimateButton { margin-top: 14px }
 #planStatus:not(:empty), #costStatus:not(:empty), #resumeButton { margin-top: 12px }
 #planStatus[data-state=error], #costStatus[data-state=error] { color: #9c241d }
+#planStatus[data-state=paused] { color: #77520f }
+#planButton[data-pending=true] { color: #164e89; background: white; border: 1px solid #b9cce1 }
+#resumeButton:not([hidden]) { color: white; background: #175ca7; border-color: #175ca7 }
+#resumeButton:hover:enabled { background: #0e477f }
 progress { margin-top: 12px; width: 100%; height: 10px; accent-color: #187654 }
 .switch { display: flex; gap: 8px; margin: 24px 0 12px }
 .switch button, #resumeButton, #togglePageInsightsBtn { border: 1px solid #b9cce1; color: #164e89; background: white }
@@ -126,7 +130,7 @@ button.plain:hover:enabled { background: #e6effa }
 </header>
 
 <section class="card" aria-labelledby="uploadTitle">
-  <div class="sectionHead"><h2 id="uploadTitle">Upload plan</h2><small>AIas report 2.3</small></div>
+  <div class="sectionHead"><h2 id="uploadTitle">Upload plan</h2><small>AIas report 2.3.2</small></div>
   <div class="row">
     <input type="file" id="file" aria-label="Plan file" accept=".pdf,.png,.jpg,.jpeg,.webp">
     <button id="planButton" type="button" onclick="upload()">Analyze Plan</button>
@@ -213,6 +217,11 @@ const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 const retryDelays = [2000, 4000, 8000, 12000, 15000];
 const jobKey = "aias.pendingPlanJob.v2";
 let pendingJob = null;
+let pausedJob = null;
+const missingJobDelays = [1500, 3000, 6000];
+function reference(id) {
+    return "Reference " + String(id).slice(0, 8) + ".";
+}
 let busy = false;
 let planName = "";
 let planFile = null;
@@ -539,6 +548,10 @@ byId("file").addEventListener("change", () => {
 function rememberJob(id) {
     // Only the opaque job ID is kept in this tab, never plans, bids or client details.
     pendingJob = id;
+    pausedJob = null;
+    byId("resumeButton").textContent = "Retry status check";
+    byId("planButton").dataset.pending = String(Boolean(id));
+    byId("planButton").textContent = id ? "Start new analysis" : "Analyze Plan";
     byId("resumeButton").hidden = !id || busy;
     try {
         if (id) sessionStorage.setItem(jobKey, id);
@@ -684,6 +697,8 @@ function validReport(data) {
 
 async function pollPlanJob(id) {
     let failures = 0;
+    let misses = 0;
+    let lastSaved = 0;
     while (pendingJob === id) {
         let job;
         try {
@@ -691,16 +706,29 @@ async function pollPlanJob(id) {
             if (job.job_id && job.job_id !== id) {
                 throw new RequestError("The response belongs to a different job.");
             }
-            if (!["queued", "processing", "complete", "failed"].includes(job.status) ||
+            if (!["queued", "processing", "paused", "complete", "failed"].includes(job.status) ||
                 (job.status === "complete" && !validReport(job.result))) {
                 throw new RequestError("The plan status or completed report was incomplete.", true);
             }
         } catch (err) {
             if (pendingJob !== id) return;
+            if (err.status === 404) {
+                if (misses < missingJobDelays.length && failures < retryDelays.length) {
+                    const delay = missingJobDelays[misses++];
+                    failures++;
+                    statusText("planStatus", "Looking for the same job again. No new upload. " +
+                        reference(id) + " Check " + misses + " of " + missingJobDelays.length + ".");
+                    await wait(delay);
+                    continue;
+                }
+                const last = lastSaved ? " Last progress was " + lastSaved + " pages." : "";
+                throw new Error("The server cannot find this job." + last + " " + reference(id) +
+                    " Choose Retry status check first. If storage was reset, select the PDF and start a new analysis.");
+            }
             if (!err.retryable) {
                 rememberJob(null);
-                if ([404,410].includes(err.status)) {
-                    throw new Error("This job is no longer available. It may have expired or the server restarted. Choose Analyze Plan to start a new run.");
+                if (err.status === 410) {
+                    throw new Error("This job expired. Select the PDF and choose Analyze Plan to start again.");
                 }
                 throw err;
             }
@@ -715,6 +743,19 @@ async function pollPlanJob(id) {
         }
         if (pendingJob !== id) return;
         failures = 0;
+        misses = 0;
+        lastSaved = Number(job.pages_processed) || 0;
+        if (job.status === "paused") {
+            pausedJob = id;
+            byId("resumeButton").textContent = "Continue analysis";
+            const saved = lastSaved + (job.pages_target ? " of " + job.pages_target : "");
+            statusText("planStatus", "Analysis paused. " + saved + " pages saved. " +
+                (job.error ? job.error + " " : "") +
+                "Choose Continue analysis to use the saved PDF. The unfinished page may run again. " +
+                reference(id), true);
+            byId("planStatus").dataset.state = "paused";
+            return;
+        }
         if (job.status === "failed") {
             rememberJob(null);
             throw new Error(job.error || "The plan job failed.");
@@ -726,9 +767,11 @@ async function pollPlanJob(id) {
         }
         const pct = Math.min(99, Math.max(0, Number(job.progress) || 0));
         byId("progress").value = pct;
-        statusText("planStatus", "Processing plan · " + pct + "% · Page " +
+        const progress = job.status === "queued" ? "Queued · Waiting for PDF processing" :
+            "Processing plan · " + pct + "% · Page " +
             (job.current_page || job.pages_processed || 0) + " of " + (job.pages_target || "?") +
-            " · " + (job.current_step || job.status));
+            " · " + (job.current_step || job.status);
+        statusText("planStatus", progress + " · " + reference(id));
         await wait(2000);
     }
 }
@@ -763,10 +806,24 @@ async function runPlan(task) {
 }
 
 async function resumePlan() {
-    if (!pendingJob) return;
+    const id = pendingJob;
+    if (!id) return;
     await runPlan(async () => {
+        if (pausedJob === id) {
+            // Only a deliberate click can restart work. An uncertain POST is followed by reads only.
+            pausedJob = null;
+            byId("resumeButton").textContent = "Retry status check";
+            statusText("planStatus", "Opening the saved PDF and page checkpoints…");
+            try {
+                const reply = await requestJSON("/plan-jobs/" + encodeURIComponent(id) + "/resume",
+                    {method: "POST"}, 30000);
+                if (reply.job_id !== id) throw new Error("The response belongs to a different job.");
+            } catch (err) {
+                if (!(err.retryable || err.status === 404)) throw err;
+            }
+        }
         statusText("planStatus", "Reconnecting to the existing plan job…");
-        await pollPlanJob(pendingJob);
+        await pollPlanJob(id);
     });
 }
 
@@ -829,7 +886,7 @@ function displayPlanResult(data, name) {
 
 try {
     const id = sessionStorage.getItem(jobKey);
-    if (id) {
+    if (id && /^[0-9a-z-]{1,80}$/i.test(id)) {
         rememberJob(id);
         statusText("planStatus", "A previous plan job may still be running. Retry its status check before uploading again.");
     }
@@ -1046,8 +1103,8 @@ function buildDetailedPlanReport(data){
 
     lines.push("DETAILED PLAN ANALYSIS");
     lines.push("======================");
-    lines.push("Report 2.3 | Analyzer " + (parsed.analyzer_version || "version unavailable"));
-    if (parsed.analyzer_version !== "2.3") {
+    lines.push("Report 2.3.2 | Analyzer " + (parsed.analyzer_version || "version unavailable"));
+    if (parsed.analyzer_version !== "2.3.2") {
         lines.push("Version mismatch. Check the backend deployment and start a new analysis.");
     }
     const modes = parsed.analysis_modes || {};
