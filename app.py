@@ -139,7 +139,11 @@ def home():
 
 @app.route("/plan-ping", methods=["GET", "POST"])
 def plan_ping():
-    return jsonify({"ok": True, "route": "plan-ping works", "version": JOB_VERSION})
+    from plan_jobs import memory_limits
+    response = jsonify({"ok": True, "route": "plan-ping works", "version": JOB_VERSION,
+                        **memory_limits()})
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.route("/analyze-plan", methods=["POST"])
