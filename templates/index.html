@@ -40,6 +40,10 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 #planStatus:not(:empty), #costStatus:not(:empty), #resumeButton { margin-top: 12px }
 #planStatus[data-state=error], #costStatus[data-state=error] { color: #9c241d }
 #planStatus[data-state=paused] { color: #77520f }
+#coverageNotice, #costNotice { margin: 8px 0 16px; border: 1px solid #e3ca91; border-left: 4px solid #ae6d00; background: #fff9ea; color: #67420d; padding: 13px 15px; border-radius: 8px; overflow-wrap: anywhere }
+#coverageNotice h3 { margin: 0 0 5px; font-size: 16px }
+#coverageNotice p { margin: 5px 0 0; font-size: 14px; line-height: 1.6 }
+#coverageNotice a { color: #115b9a; font-weight: 600; white-space: nowrap }
 #planButton[data-pending=true] { color: #164e89; background: white; border: 1px solid #b9cce1 }
 #resumeButton:not([hidden]) { color: white; background: #175ca7; border-color: #175ca7 }
 #resumeButton:hover:enabled { background: #0e477f }
@@ -130,7 +134,7 @@ button.plain:hover:enabled { background: #e6effa }
 </header>
 
 <section class="card" aria-labelledby="uploadTitle">
-  <div class="sectionHead"><h2 id="uploadTitle">Upload plan</h2><small>AIas report 2.3.2</small></div>
+  <div class="sectionHead"><h2 id="uploadTitle">Upload plan</h2><small>AIas report 2.3.3</small></div>
   <div class="row">
     <input type="file" id="file" aria-label="Plan file" accept=".pdf,.png,.jpg,.jpeg,.webp">
     <button id="planButton" type="button" onclick="upload()">Analyze Plan</button>
@@ -192,11 +196,13 @@ button.plain:hover:enabled { background: #e6effa }
   </div>
   <section id="planPanel" aria-label="Plan analysis" hidden>
     <p id="planLabel" class="caption"></p>
+    <div id="coverageNotice" hidden></div>
     <details id="scheduleReview" hidden></details>
     <div id="planResult" class="result"></div>
   </section>
   <section id="costPanel" aria-label="Cost and bid" hidden>
     <p id="costLabel" class="caption"></p>
+    <div id="costNotice" hidden></div>
     <div class="grid">
       <div class="metric"><h4>Total Cost</h4><h3 id="cost"></h3></div>
       <div class="metric"><h4>Recommended Bid</h4><h3 id="bid"></h3></div>
@@ -504,6 +510,37 @@ function setBusy(value) {
     for (const id of ["file", "planButton", "estimator", "resumeButton"]) byId(id).disabled = value;
 }
 
+function reviewCoverage(data) {
+    const box = byId("coverageNotice");
+    box.replaceChildren();
+    const c = data.parsed.page_coverage;
+    box.hidden = !c?.partial;
+    if (box.hidden) return;
+    box.append(tag("h3", "Review before pricing · " + c.analyzed + " of " + data.pages_requested + " pages analyzed"));
+    for (const [label, pages] of [
+        ["Unread · Check the original drawing", c.unread],
+        ["Text only · Check graphics and schedules", c.native_only],
+        ["Reduced detail · Verify small print", c.reduced]
+    ]) {
+        if (!Array.isArray(pages) || !pages.length) continue;
+        const row = tag("p", label + " · ");
+        pages.forEach((n, i) => {
+            if (i) row.append(", ");
+            if (drawingURL && Number.isInteger(n) && n > 0) {
+                const link = tag("a", "Page " + n);
+                link.href = drawingURL + "#page=" + n;
+                link.target = "_blank";
+                link.rel = "noopener noreferrer";
+                row.append(link);
+            } else {
+                row.append("Page " + n);
+            }
+        });
+        box.append(row);
+    }
+    if (c.outside_limit) box.append(tag("p", "Outside the page limit · Pages " + (c.processed + 1) + "–" + data.pages_requested));
+}
+
 function statusText(id, message, error = false) {
     const el = byId(id);
     el.textContent = message;
@@ -523,6 +560,7 @@ function selectReport(which) {
 
 function clearEstimate() {
     hasCost = false;
+    byId("costNotice").hidden = true;
     showPricedLines(null);
     for (const id of ["cost", "bid", "score", "decision", "costLabel", "costResult"]) {
         byId(id).replaceChildren();
@@ -679,6 +717,9 @@ async function send() {
             basis, pending ? "Budget review pending" : "Budget " + formatMoney(d.budget)]
             .filter(Boolean).join(" · ");
         hasCost = true;
+        byId("costNotice").hidden = !partialPlan;
+        byId("costNotice").textContent = partialPlan ?
+            "Preliminary estimate. Check the flagged sheets in Plan analysis before submitting a bid." : "";
         selectReport("cost");
         const source = d.analysis_source === "model_and_ai" ? "Includes AI review notes." :
             d.analysis_source === "model_only" ? "The full calculated report is available. No AI notes were returned." : "";
@@ -772,6 +813,7 @@ async function pollPlanJob(id) {
             (job.current_page || job.pages_processed || 0) + " of " + (job.pages_target || "?") +
             " · " + (job.current_step || job.status);
         statusText("planStatus", progress + " · " + reference(id));
+        byId("planButton").textContent = "Analyzing…";
         await wait(2000);
     }
 }
@@ -801,6 +843,7 @@ async function runPlan(task) {
     } finally {
         setBusy(false);
         byId("progress").hidden = true;
+        byId("planButton").textContent = pendingJob ? "Start new analysis" : "Analyze Plan";
         byId("resumeButton").hidden = !pendingJob;
     }
 }
@@ -870,9 +913,11 @@ function displayPlanResult(data, name) {
         updateSheet();
     }
     reviewSchedules(data.parsed.schedule_results || [], file);
+    reviewCoverage(data);
     currentReviews = buildMissingInfo(data.parsed);
     const modes = data.parsed.analysis_modes || {};
-    partialPlan = data.pages_analyzed < data.pages_requested || !!(modes.page_image_error || modes.page_no_text);
+    partialPlan = !!data.parsed.page_coverage?.partial ||
+        data.pages_analyzed < data.pages_requested || !!(modes.page_image_error || modes.page_no_text);
     if (differentPlan) {
         byId("budget").value = "";
         byId("timeline").value = "";
@@ -881,7 +926,13 @@ function displayPlanResult(data, name) {
     planFile = file || null;
     byId("planLabel").textContent = "Plan analysis · " + name;
     selectReport("plan");
-    statusText("planStatus", "Plan ready. Check the project details and optional quantities, then choose Analyze Project for costs.");
+    if (partialPlan) {
+        statusText("planStatus", "Report ready for review. " + (data.pages_analyzed ?? 0) + " of " +
+            (data.pages_requested ?? "?") + " pages analyzed. Check the flagged sheets below before pricing.");
+        byId("planStatus").dataset.state = "paused";
+    } else {
+        statusText("planStatus", "Plan ready. Check the project details and optional quantities, then choose Analyze Project for costs.");
+    }
 }
 
 try {
@@ -970,6 +1021,7 @@ function appendPageInsight(lines, item) {
     const tags = (item.page_tags || []).filter(tag => tag !== item.page_type);
     const extra = tags.length ? " | tags: " + tags.join(", ") : "";
     lines.push(`Page ${item.page} — ${item.page_type}${extra}${importance}`);
+    if (item.review_reason) lines.push("Review · " + item.review_reason);
     if (item.mode) lines.push("Analysis method · " + item.mode);
     if (title || item.classification_source) {
         lines.push([title, item.classification_source].filter(Boolean).join(" · "));
@@ -1103,11 +1155,18 @@ function buildDetailedPlanReport(data){
 
     lines.push("DETAILED PLAN ANALYSIS");
     lines.push("======================");
-    lines.push("Report 2.3.2 | Analyzer " + (parsed.analyzer_version || "version unavailable"));
-    if (parsed.analyzer_version !== "2.3.2") {
+    lines.push("Report 2.3.3 | Analyzer " + (parsed.analyzer_version || "version unavailable"));
+    if (parsed.analyzer_version !== "2.3.3") {
         lines.push("Version mismatch. Check the backend deployment and start a new analysis.");
     }
     const modes = parsed.analysis_modes || {};
+    const coverage = parsed.page_coverage;
+    if (coverage?.partial) {
+        lines.push("PARTIAL REVIEW · " + coverage.analyzed + " of " + data.pages_requested + " pages analyzed.");
+        if (coverage.unread?.length) lines.push("Unread PDF pages · " + coverage.unread.join(", "));
+        if (coverage.native_only?.length) lines.push("Text only · " + coverage.native_only.join(", "));
+        if (coverage.reduced?.length) lines.push("Reduced detail · " + coverage.reduced.join(", "));
+    }
     const fallback = data.mode === "pdf_text_preextract_only" ? data.pages_analyzed :
         (modes.page_text_preextract_only || 0) + (modes.schedule_fallback || 0);
     if (parsed.plan_scores?.estimate_confidence) lines.push("Estimate confidence · " + parsed.plan_scores.estimate_confidence);
@@ -1301,10 +1360,9 @@ function buildDetailedPlanReport(data){
     lines.push("-------------------");
     lines.push(`Plan Mode: ${data.mode || "unknown"}`);
     lines.push(`Total Pages: ${data.pages_requested || "N/A"}`);
-    lines.push(`Pages Analyzed: ${data.pages_analyzed || "N/A"}`);
-    if (data.pages_analyzed && data.pages_requested > data.pages_analyzed) {
-        lines.push(`Partial set. ${data.pages_requested - data.pages_analyzed} pages were outside the page limit.`);
-    }
+    lines.push(`Pages Analyzed: ${data.pages_analyzed ?? "N/A"}`);
+    const outside = coverage?.outside_limit ?? (data.pages_requested - data.pages_analyzed);
+    if (outside > 0) lines.push(`Partial set. ${outside} pages were outside the page limit.`);
     lines.push(`Project Type: ${parsed.project_type || "Not detected"}`);
     lines.push(`Estimated Size: ${
         parsed.estimated_size_sqft
