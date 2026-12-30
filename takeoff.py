@@ -259,4 +259,3 @@ def collect_takeoff(parsed, pages):
                      ". Confirm on site drawings before including this work.")
     parsed["takeoff"] = {"items": items, "facts": facts, "door_rows": details}
     parsed["quantity_review_notes"] = list(dict.fromkeys((parsed.get("quantity_review_notes") or []) + notes))
-
