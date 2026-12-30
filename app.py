@@ -10,7 +10,6 @@ from cost_engine import (
     cost_per_sqft,
     detect_project_type,
     adjustments,
-    build_cost_summary,
     normalize_scope,
     apply_scope_cost,
     estimate_rooms
@@ -26,7 +25,7 @@ from decision_engine import (
 )
 
 from parsers import parse_budget, parse_size, extract_timeline_months
-from ai_engine import build_fallback_analysis, build_ai_analysis
+from bid_review import build_review, price_lines
 from plan_engine import analyze_uploaded_plan
 
 def estimate_contingency(scope, timeline_months, materials, description):
@@ -92,20 +91,29 @@ def optional_budget(raw):
     return amount
 
 
-def estimate_only_summary(reason, materials, labor, contingency, minimum, aggressive,
-                          recommended, profit, margin):
-    return (
-        f"{reason} Enter a positive budget to assess affordability and score the lead.\n\n"
-        "## Cost breakdown\n"
-        f"Materials  ${materials:,.0f}\nLabor  ${labor:,.0f}\n"
-        f"Contingency applied  {contingency:.1%}\n\n"
-        "## Bid options\n"
-        f"Minimum  ${minimum:,.0f}\nAggressive  ${aggressive:,.0f}\n"
-        f"Recommended  ${recommended:,.0f}\n\n"
-        "## Projected profit\n"
-        f"At the recommended bid, projected profit is ${profit:,.0f} "
-        f"with a {margin:.1f}% margin. This assumes the estimated costs hold."
-    )
+def estimate_inputs(data):
+    """Reject a missing basis before a legacy size parser can substitute its sample size."""
+    value = data.get("size")
+    raw = str(value or "").strip()
+    if (not isinstance(value, (str, int, float)) or not re.search(r"[1-9]", raw)
+            or raw.startswith(("-", "−")) or len(raw) > 160):
+        raise ValueError("Enter a positive project size or measured dimensions before pricing.")
+    try:
+        sqft = parse_size(raw)
+        if not sqft or not math.isfinite(sqft) or sqft <= 0 or not math.isfinite(sqft * 10000):
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("Check the project size and units.") from None
+    try:
+        budget = optional_budget(data.get("budget"))
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("Check the client budget. Enter an amount or leave it blank.") from None
+    return sqft, budget, price_lines(data.get("takeoff", []))
+
+
+def schedule_for_adjustments(text):
+    # Avoid matching '2 month' inside '12 months' in older cost engines.
+    return re.sub(r"(?i)\b(?:\d{2,}|\d+\.\d+)\s*months?\b", "specified duration", text)
 
 
 app = Flask(__name__)
@@ -197,13 +205,16 @@ def get_plan_job_route(job_id):
 @app.route("/analyze", methods=["POST"])
 def analyze():
     try:
-        data = request.get_json(force=True) or {}
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "Send project details as JSON."}), 400
+        for field in ("project", "scope", "city", "description", "materials", "timeline"):
+            if not isinstance(data.get(field, ""), str):
+                return jsonify({"error": "Check the " + field + " field."}), 400
 
         project = data.get("project", "")
         scope_input = data.get("scope", "")
-        size_raw = data.get("size", "")
         materials = data.get("materials", "")
-        budget_raw = data.get("budget", "")
         timeline_raw = data.get("timeline", "")
         city = data.get("city", "")
         description = data.get("description", "")
@@ -211,11 +222,10 @@ def analyze():
         # -----------------------------
         # PARSING
         # -----------------------------
-        size_sqft = parse_size(size_raw)
         try:
-            budget = optional_budget(budget_raw)
-        except (ValueError, TypeError, OverflowError):
-            return jsonify({"error": "Check the client budget. Enter an amount or leave it blank."}), 400
+            size_sqft, budget, takeoff = estimate_inputs(data)
+        except ValueError as err:
+            return jsonify({"error": str(err)}), 400
         timeline_months = extract_timeline_months(timeline_raw)
 
         # -----------------------------
@@ -270,7 +280,7 @@ def analyze():
         material_factor, labor_factor, timeline_factor, site_factor = adjustments(
             materials=materials,
             city=city,
-            timeline=timeline_raw,
+            timeline=schedule_for_adjustments(timeline_raw),
             description=description
         )
 
@@ -283,7 +293,9 @@ def analyze():
             description=description
         )
 
-        total_cost = total_cost * (1 + contingency_factor)
+        adjusted = total_cost
+        contingency = adjusted * contingency_factor
+        total_cost = adjusted + contingency
 
         # -----------------------------
         # COST STABILITY LIMITS
@@ -293,13 +305,22 @@ def analyze():
 
         max_cost = size_sqft * 600
         total_cost = min(total_cost, max_cost)
+        bounded = total_cost
 
         # -----------------------------
         # ROOM BREAKDOWN
         # -----------------------------
         rooms = []
-        if isinstance(data.get("rooms"), list):
+        if data.get("rooms") is not None:
             rooms = data.get("rooms")
+            if not isinstance(rooms, list):
+                return jsonify({"error": "Supply rooms as a list."}), 400
+            for room in rooms:
+                if not isinstance(room, dict) or not isinstance(room.get("type"), str):
+                    return jsonify({"error": "Check the room type."}), 400
+                for value in (room.get("count", 1), room.get("avg_size", 150)):
+                    if type(value) not in (float, int) or not 0 <= value <= 1e9:
+                        return jsonify({"error": "Check room quantities and sizes."}), 400
 
         room_breakdown, room_total = estimate_rooms(rooms, 1.0)
 
@@ -311,6 +332,16 @@ def analyze():
         # -----------------------------
         material_cost = total_cost * 0.45
         labor_cost = total_cost * 0.55
+        model = {
+            "base": base_cost,
+            "factors": {"material": material_factor, "location": labor_factor,
+                        "timeline": timeline_factor, "site": site_factor},
+            "adjusted": adjusted, "contingency": contingency,
+            "limit_delta": bounded - (adjusted + contingency), "room_delta": total_cost - bounded,
+            "modeled_cost": total_cost,
+        }
+        # Extra rows are explicit all-in direct costs. Comparisons do not affect the bid.
+        total_cost += takeoff["extra"]
 
         # -----------------------------
         # BIDS
@@ -328,15 +359,19 @@ def analyze():
 
         min_profit = min_bid - total_cost
         expected_profit = recommended_bid - total_cost
-        max_profit = aggressive_bid - total_cost
+        bid_options = [
+            {"label": label, "bid": price, "profit": price - total_cost,
+             "margin": 100 * (price - total_cost) / price}
+            for label, price in (("Minimum", min_bid), ("Aggressive", aggressive_bid), ("Recommended", recommended_bid))
+        ]
+        max_profit = max(option["profit"] for option in bid_options)
         margin_percent = (expected_profit / recommended_bid * 100) if recommended_bid else 0
 
         # -----------------------------
         # DECISION ENGINE
         # -----------------------------
         if budget_status != "provided":
-            # Scores and generated advice depend on the client's budget. Leave
-            # them pending and keep all independent pricing outputs available.
+            # Financial scores stay pending. The full scope review runs for every project.
             lead = risk = deal = None
             decision_label, decision_color = "NEEDS BUDGET", "yellow"
             decision_reason = (
@@ -344,10 +379,6 @@ def analyze():
                 else "The client budget was entered as $0. Confirm that amount."
             )
             flags = [decision_reason]
-            analysis = estimate_only_summary(
-                decision_reason, material_cost, labor_cost, contingency_factor, min_bid,
-                aggressive_bid, recommended_bid, expected_profit, margin_percent
-            )
         else:
             lead = lead_score(size_sqft, budget, total_cost)
             decision_label, decision_reason = decision(total_cost, budget)
@@ -377,114 +408,47 @@ def analyze():
                 size=size_sqft
             )
 
-            # -----------------------------
-            # SUMMARY
-            # -----------------------------
-            summary = build_cost_summary(
-                project_type=project_type,
-                size_sqft=size_sqft,
-                city=city,
-                low=low,
-                high=high,
-                base_cost=base_cost,
-                total_cost=total_cost,
-                material_factor=material_factor,
-                labor_factor=labor_factor,
-                timeline_factor=timeline_factor,
-                site_factor=site_factor
-            )
-
-            # -----------------------------
-            # ANALYSIS
-            # -----------------------------
-            analysis = build_fallback_analysis(
-                project=project,
-                city=city,
-                project_type=project_type,
-                size_sqft=size_sqft,
-                total_cost=total_cost,
-                timeline_months=timeline_months,
-                decision_label=decision_label,
-                decision_reason=decision_reason,
-                expected_profit=expected_profit,
-                margin_percent=margin_percent,
-                risk=risk,
-                deal=deal,
-                flags=flags,
-                contingency_percent=contingency_factor * 100,
-                budget=budget,
-                budget_gap=budget_gap,
-                recommended_bid=recommended_bid,
-                aggressive_bid=aggressive_bid,
-                min_bid=min_bid
-            )
-
-            if client:
-                ai_text = build_ai_analysis(
-                    client=client,
-                    project=project,
-                    project_type=project_type,
-                    size_sqft=size_sqft,
-                    city=city,
-                    materials=materials,
-                    budget=budget,
-                    timeline_months=timeline_months,
-                    description=description,
-                    total_cost=total_cost,
-                    material_cost=material_cost,
-                    labor_cost=labor_cost,
-                    recommended_bid=recommended_bid,
-                    aggressive_bid=aggressive_bid,
-                    min_bid=min_bid,
-                    budget_gap=budget_gap,
-                    budget_ratio=budget_ratio,
-                    lead_score_value=lead,
-                    decision_label=decision_label,
-                    risk=risk,
-                    deal=deal,
-                    expected_profit=expected_profit,
-                    margin_percent=margin_percent,
-                    flags=flags,
-                    summary=summary
-                )
-                if ai_text:
-                    analysis = ai_text
-
-        return jsonify({
-            "analysis": analysis,
-            "data": {
-                "project_type": project_type,
-                "scope": scope,
-                "size_sqft": size_sqft,
-                "base_cost_per_sqft": base_cost_per_sqft,
-                "budget": budget,
-                "budget_status": budget_status,
-                "timeline_months": timeline_months,
-                "total_cost": total_cost,
-                "contingency_percent": round(contingency_factor * 100, 1),
-                "material_cost": material_cost,
-                "labor_cost": labor_cost,
-                "recommended_bid": recommended_bid,
-                "aggressive_bid": aggressive_bid,
-                "min_bid": min_bid,
-                "budget_gap": budget_gap,
-                "budget_ratio": budget_ratio,
-                "lead_score": lead,
-                "decision": decision_label,
-                "decision_reason": decision_reason,
-                "decision_color": decision_color,
-                "risk_score": risk,
-                "deal_score": deal,
-                "rooms": room_breakdown,
-                "profit": {
-                    "min_profit": min_profit,
-                    "expected_profit": expected_profit,
-                    "max_profit": max_profit,
-                    "margin_percent": margin_percent
-                },
-                "flags": flags
-            }
+        result = {
+            "model": model, "takeoff": takeoff, "bid_options": bid_options,
+            "budget_to_bid": budget - recommended_bid if budget is not None else None,
+            "project_type": project_type,
+            "scope": scope,
+            "size_sqft": size_sqft,
+            "base_cost_per_sqft": base_cost_per_sqft,
+            "budget": budget,
+            "budget_status": budget_status,
+            "timeline_months": timeline_months,
+            "total_cost": total_cost,
+            "contingency_percent": round(contingency_factor * 100, 1),
+            "material_cost": material_cost,
+            "labor_cost": labor_cost,
+            "recommended_bid": recommended_bid,
+            "aggressive_bid": aggressive_bid,
+            "min_bid": min_bid,
+            "budget_gap": budget_gap,
+            "budget_ratio": budget_ratio,
+            "lead_score": lead,
+            "decision": decision_label,
+            "decision_reason": decision_reason,
+            "decision_color": decision_color,
+            "risk_score": risk,
+            "deal_score": deal,
+            "rooms": room_breakdown,
+            "profit": {
+                "min_profit": min_profit,
+                "expected_profit": expected_profit,
+                "max_profit": max_profit,
+                "margin_percent": margin_percent
+            },
+            "flags": flags or []
+        }
+        reviews = data.get("review_notes")
+        notes = [" ".join(x.split())[:240] for x in reviews[:20] if isinstance(x, str) and x.strip()] if isinstance(reviews, list) else []
+        analysis = build_review(client, result, {
+            "materials": materials, "description": description, "city": city,
+            "review_notes": notes, "partial": data.get("partial") is True,
         })
+        return jsonify({"analysis": analysis, "data": result})
 
     except Exception:
         app.logger.exception("Estimate failed")
