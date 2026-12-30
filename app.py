@@ -1,7 +1,7 @@
 from flask import Flask, request, jsonify, render_template
 from flask_cors import CORS
 from openai import OpenAI
-from plan_jobs import create_plan_job, get_plan_job, report_view, start_plan_job, JOB_VERSION
+from plan_jobs import resume_plan_job, create_plan_job, get_plan_job, report_view, start_plan_job, JOB_VERSION
 import math
 import re
 import os
@@ -26,6 +26,7 @@ from decision_engine import (
 
 from parsers import parse_budget, parse_size, extract_timeline_months
 from bid_review import build_review, price_lines
+import job_store
 from plan_engine import analyze_uploaded_plan
 
 def estimate_contingency(scope, timeline_months, materials, description):
@@ -119,6 +120,12 @@ def schedule_for_adjustments(text):
 app = Flask(__name__)
 CORS(app)
 
+# An unavailable plan directory must not take the manual cost estimator offline.
+try:
+    job_store.initialize()
+except OSError:
+    app.logger.warning("Plan storage unavailable. Check the private job directory.")
+
 client = None
 api_key = os.getenv("OPENAI_API_KEY")
 if api_key:
@@ -167,14 +174,14 @@ def create_plan_job_route():
             return jsonify({"error": "No file uploaded"}), 400
 
         filename = getattr(file, "filename", "uploaded_plan.pdf")
-        file_bytes = file.read()
+        if not filename.lower().endswith(".pdf"):
+            return jsonify({"error": "Choose a PDF for background analysis."}), 400
 
         job_id = create_plan_job(filename)
 
         start_plan_job(
             job_id=job_id,
-            client=client,
-            file_bytes=file_bytes,
+            file_bytes=file.stream,
             filename=filename
         )
 
@@ -184,20 +191,42 @@ def create_plan_job_route():
             "message": "Plan job created."
         }), 202
 
+    except OSError:
+        app.logger.exception("Could not save the plan upload")
+        return jsonify({"error": "Plan storage is unavailable. Check free disk space and folder permissions."}), 503
     except Exception:
         app.logger.exception("Plan job creation failed")
         return jsonify({"error": "The plan job could not start. Check the server log."}), 500
 
 
+@app.route("/plan-jobs/<job_id>/resume", methods=["POST"])
+def resume_plan_job_route(job_id):
+    if not client:
+        return jsonify({"error": "OpenAI not configured"}), 500
+    try:
+        state = resume_plan_job(job_id)
+        return jsonify({"job_id": job_id, "status": state}), 202
+    except FileNotFoundError:
+        return jsonify({"error": "Saved pages or the source PDF are no longer available here."}), 404
+    except OSError:
+        app.logger.exception("Plan storage unavailable")
+        return jsonify({"error": "Could not open saved work. Check storage and retry status."}), 503
+
+
 @app.route("/plan-jobs/<job_id>", methods=["GET"])
 def get_plan_job_route(job_id):
     # Existing integrations get the complete evidence archive by default.
-    job = get_plan_job(job_id, view=request.args.get("view", "full"))
-    if not job:
-        response = jsonify({"error": "This plan job is unavailable. It may have expired or the server restarted."})
-        response.status_code = 404
-    else:
-        response = jsonify(job)
+    try:
+        job = get_plan_job(job_id, view=request.args.get("view", "full"))
+        if not job:
+            response = jsonify({"error": "This server cannot find that plan job.", "code": "job_missing"})
+            response.status_code = 404
+        else:
+            response = jsonify(job)
+    except (OSError, ValueError):
+        app.logger.exception("Could not read shared plan job")
+        response = jsonify({"error": "Plan storage is temporarily unavailable."})
+        response.status_code = 503
     response.headers["Cache-Control"] = "private, no-store"
     return response
 
