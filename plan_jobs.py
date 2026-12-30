@@ -1,12 +1,14 @@
-import gzip
 import io
-import json
+import gc
+import subprocess
+from pathlib import Path
+import os
+import sys
 import threading
-import time
 import traceback
-import uuid
 from collections import Counter
 
+import job_store as store
 from plan_engine import (
     analyze_schedule, apply_sheet_facts, classify_plan_page, iter_pdf_sheets, sheet_title_type,
     pre_extract_plan_data,
@@ -14,19 +16,21 @@ from plan_engine import (
     analyze_pdf_text_with_ai,
     analyze_image_with_ai,
     merge_plan_data,
-    render_pdf_page_to_png,
+    render_pdf_page_to_png,  # Compatibility for tools that imported this helper.
+    render_vision_page, check_memory_error,
     get_pdf_page_count,
     extract_page_text,  # Re-export the existing helper for older callers.
     release_pdf_cache,
 )
 
-JOB_VERSION = "2.3"
-PLAN_JOBS = {}
-_JOB_LOCK = threading.Lock()
-_FINISHED_TTL = 3600
-_MAX_FINISHED = 8
+JOB_VERSION = store.VERSION
 MAX_MVP_PAGES = 100
 BATCH_SIZE = 5
+_ISOLATED = object()
+_MIB = 1024 * 1024
+_MAX_CHILD_MIB = 260
+_MAX_COMBINED_MIB = 390  # Leave room for the host, Gunicorn and unrelated requests.
+_MEMORY_EXIT = 75
 
 GLOBAL_FACT_VOTE_FIELDS = [
     "project_type",
@@ -149,36 +153,8 @@ def vote_global_facts(page_results):
     return final_facts, confidence
 
 
-def _prune_finished():
-    """Called under _JOB_LOCK. A queued or running job must never be evicted."""
-    now = time.monotonic()
-    finished = sorted((job["_finished"], key) for key, job in PLAN_JOBS.items()
-                      if "_finished" in job)
-    for i, (stamp, key) in enumerate(finished):
-        if now - stamp >= _FINISHED_TTL or i < len(finished) - _MAX_FINISHED:
-            del PLAN_JOBS[key]
-
-
 def create_plan_job(filename):
-    job_id = str(uuid.uuid4())
-    job = {
-        "job_id": job_id,
-        "job_version": JOB_VERSION,
-        "filename": filename,
-        "status": "queued",
-        "progress": 0,
-        "pages_processed": 0,
-        "total_pages": 0,
-        "result": None,
-        "error": None,
-        "current_page": None,
-        "current_step": "queued",
-        "pages_target": 0,
-    }
-    with _JOB_LOCK:
-        _prune_finished()
-        PLAN_JOBS[job_id] = job
-    return job_id
+    return store.create(filename)
 
 
 def report_view(result):
@@ -200,34 +176,26 @@ def report_view(result):
 
 
 def _finish_job(job, result=None, error=None):
-    """Prepare both views before publishing completion. Only the report stays expanded."""
-    report, archive = None, None
-    if result is not None:
-        report = report_view(result)
-        buf = io.BytesIO()
-        with gzip.open(buf, "wt", encoding="utf-8", compresslevel=1) as out:
-            json.dump(result, out, separators=(",", ":"), allow_nan=False)
-        archive = buf.getvalue()
+    store.finish(job, result=result, report=report_view(result) if result is not None else None, error=error)
+    _log(job, job["status"])
 
-    status = "complete" if report is not None else "failed"
-    with _JOB_LOCK:
-        job.update(status=status, current_step=status, current_page=None, progress=100,
-                   result=report, error=error, _archive=archive, _finished=time.monotonic())
-        _prune_finished()
+
+def _log(job, message):
+    # Only a short reference in application logs. Never log plans, API keys or raw model responses.
+    memory = ""
+    try:
+        import resource
+        # Linux reports maximum resident set size in KiB.
+        units = 1024 ** 2 if sys.platform == 'darwin' else 1024
+        memory = "peak_worker_mib=" + str(round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / units))
+    except (ImportError, OSError, AttributeError):
+        pass
+    print("AIas plan", job["job_id"][:8], "pid", os.getpid(), message,
+          "page", job.get("current_page") or job["pages_processed"], "of", job["pages_target"], memory, flush=True)
 
 
 def get_plan_job(job_id, view="full"):
-    """Return a snapshot. Existing API clients still receive all pages and raw readings."""
-    with _JOB_LOCK:
-        _prune_finished()
-        job = PLAN_JOBS.get(job_id)
-        if job is None:
-            return None
-        snapshot = {key: value for key, value in job.items() if not key.startswith("_")}
-        archive = job.get("_archive")
-    if archive is not None and view != "report":
-        snapshot["result"] = json.loads(gzip.decompress(archive))
-    return snapshot
+    return store.snapshot(job_id, view)
 
 
 def build_contractor_plan_summary(parsed):
@@ -1009,7 +977,7 @@ def validate_area_relationships(reconciled_quantities):
 
     return areas
     
-def merge_page_results(page_results):
+def merge_page_results(page_results, *, evidence=None):
     from evidence_engine import apply_area_evidence, collect_page_evidence
 
     merged = {}
@@ -1042,7 +1010,11 @@ def merge_page_results(page_results):
     merged["global_fact_confidence"] = global_fact_confidence
     merged = sanitize_plan_data(merged)
 
-    readings, raw_pages = collect_page_evidence(page_results)
+    readings, raw_pages = evidence if evidence is not None else collect_page_evidence(page_results)
+    if evidence is not None:
+        # These are page-level references. They must never describe the whole plan.
+        for key in ("evidence_store", "evidence_ids", "raw_extractions_source_page"):
+            (merged.get("quantity_data") or {}).pop(key, None)
     if raw_pages:
         merged = apply_area_evidence(merged, readings)
         merged["quantity_data"].pop("raw_extractions", None)
@@ -1092,7 +1064,7 @@ def merge_page_results(page_results):
             "sheet_facts": page.get("sheet_facts"), "classification_source": page.get("classification_source"),
             "page_tags": page.get("page_tags", []),
             "page_importance": page.get("page_importance", 1), "mode": page.get("mode"),
-            "raw_measurement_count": len(quantity.get("raw_measurements") or []),
+            "raw_measurement_count": len(quantity.get("raw_measurements") or quantity.get("evidence_ids") or []),
             "insight": build_page_insight(
                 page_type, apply_field_page_type_gate(page.get("parsed") or {}, page_type)
             ),
@@ -1212,203 +1184,424 @@ def add_image_evidence(parsed, pre_data, sheet_info, page_number):
             records.append(item)
 
 
-def process_plan_job(job_id, client, file_bytes, filename):
-    with _JOB_LOCK:
-        job = PLAN_JOBS[job_id]
+def _read_one(job, client, file_bytes, page_number, sheet, reduced):
+    """Release the extracted layout, scan and provider response after each checkpoint."""
+    page_text, sheet_info, layout = sheet
+    page_index = page_number - 1
+    page_type = sheet_info["page_type"]
+    page_tags = classify_plan_page_tags(page_text, page_type)
+    page_importance = score_page_importance(page_type, page_tags)
 
-    try:
-        job.update(status="processing", progress=0, current_step="checking PDF")
+    job["current_step"] = f"classified page as {page_type}"
 
-        if not filename.lower().endswith(".pdf"):
-            _finish_job(job, error="Background plan jobs currently support PDF files only.")
-            return
+    # Preserve even a short native-text fragment on a scanned page.
+    pre_data = pre_extract_plan_data(
+        page_text or "", page_number=page_number, page_type=page_type,
+        sheet_info=sheet_info, layout=layout,
+    )
+    pre_data = sanitize_plan_data(pre_data)
 
-        total_pages = get_pdf_page_count(file_bytes) or 0
-        job["total_pages"] = total_pages
+    if sheet_info["visual_schedule"] and page_type != "unknown":
+        store.publish(job, current_step="reading embedded schedule images")
+        mode, raw = "schedule_fallback", ""
+        if client is not None:
+            try:
+                raw, response = analyze_schedule(client, file_bytes, page_index, page_text, reduced)
+                rows = response.get("schedule_rows")
+                if isinstance(rows, list):
+                    sheet_info["schedule_transcripts"] = list(dict.fromkeys(
+                        row.strip()[:300] for row in rows[:30]
+                        if isinstance(row, str) and any(ch.isdigit() for ch in row)))
+                    if sheet_info["schedule_transcripts"]:
+                        mode = "schedule_image"
+            except Exception as error:
+                check_memory_error(error)
+                raw = type(error).__name__
+        result = {"page": page_number, "page_tags": page_tags,
+            "page_importance": page_importance, "mode": mode, "raw": raw,
+            "parsed": pre_data, "pre_extracted": pre_data}
+    elif not sheet_info["visual_schedule"] and page_text and (len(page_text.strip()) > 50 or
+                      any(x["category"] == "area" for x in pre_data.get("quantity_data", {}).get("raw_measurements", []))):
+        job["current_step"] = "pre-extracting page data"
 
-        if total_pages <= 0:
-            _finish_job(job, error="Could not read PDF page count.")
-            return
+        try:
+            store.publish(job, current_step="running AI text analysis")
 
-        pages_to_process = min(total_pages, MAX_MVP_PAGES)
-        job["pages_target"] = pages_to_process
-        page_results = []
-
-        for page_index, (page_text, sheet_info, layout) in enumerate(iter_pdf_sheets(file_bytes, pages_to_process)):
-            page_number = page_index + 1
-
-            job["current_page"] = page_number
-            job["current_step"] = "extracting page text"
-
-            page_type = sheet_info["page_type"]
-            page_tags = classify_plan_page_tags(page_text, page_type)
-            page_importance = score_page_importance(page_type, page_tags)
-
-            job["current_step"] = f"classified page as {page_type}"
-
-            # Preserve even a short native-text fragment on a scanned page.
-            pre_data = pre_extract_plan_data(
-                page_text or "", page_number=page_number, page_type=page_type,
-                sheet_info=sheet_info, layout=layout,
+            raw, ai_parsed = analyze_pdf_text_with_ai(
+                client=client,
+                extracted_text=page_text[:12000],
+                pre_data=pre_data
             )
-            pre_data = sanitize_plan_data(pre_data)
 
-            if sheet_info["visual_schedule"] and page_type != "unknown":
-                job["current_step"] = "reading embedded schedule images"
-                mode, raw = "schedule_fallback", ""
-                if client is not None:
-                    try:
-                        raw, response = analyze_schedule(client, file_bytes, page_index, page_text)
-                        rows = response.get("schedule_rows")
-                        if isinstance(rows, list):
-                            sheet_info["schedule_transcripts"] = list(dict.fromkeys(
-                                row.strip()[:300] for row in rows[:30]
-                                if isinstance(row, str) and any(ch.isdigit() for ch in row)))
-                            if sheet_info["schedule_transcripts"]:
-                                mode = "schedule_image"
-                    except Exception as error:
-                        raw = type(error).__name__
-                page_results.append({"page": page_number, "page_tags": page_tags,
-                    "page_importance": page_importance, "mode": mode, "raw": raw,
-                    "parsed": pre_data, "pre_extracted": pre_data})
-            elif not sheet_info["visual_schedule"] and page_text and (len(page_text.strip()) > 50 or
-                              any(x["category"] == "area" for x in pre_data.get("quantity_data", {}).get("raw_measurements", []))):
-                job["current_step"] = "pre-extracting page data"
+            merged = merge_plan_data(pre_data, ai_parsed)
+            merged = sanitize_plan_data(merged)
 
-                try:
-                    job["current_step"] = "running AI text analysis"
-                    
-                    raw, ai_parsed = analyze_pdf_text_with_ai(
-                        client=client,
-                        extracted_text=page_text[:12000],
-                        pre_data=pre_data
-                    )
+            result = {
+                "page": page_number,
+                "page_type": page_type,
+                "page_tags": page_tags,
+                "page_importance": page_importance,
+                "mode": "page_text_hybrid",
+                "raw": raw,
+                "parsed": merged,
+                "pre_extracted": pre_data
+            }
 
-                    merged = merge_plan_data(pre_data, ai_parsed)
-                    merged = sanitize_plan_data(merged)
+        except Exception as e:
+            check_memory_error(e)
+            result = {
+                "page": page_number,
+                "page_type": page_type,
+                "page_tags": page_tags,
+                "page_importance": page_importance,
+                "mode": "page_text_preextract_only",
+                "raw": type(e).__name__,
+                "parsed": pre_data,
+                "pre_extracted": pre_data
+            }
 
-                    page_results.append({
-                        "page": page_number,
-                        "page_type": page_type,
-                        "page_tags": page_tags,
-                        "page_importance": page_importance,
-                        "mode": "page_text_hybrid",
-                        "raw": raw,
-                        "parsed": merged,
-                        "pre_extracted": pre_data
-                    })
+    else:
+        try:
+            store.publish(job, current_step="rendering scanned PDF page")
 
-                except Exception as e:
-                    page_results.append({
-                        "page": page_number,
-                        "page_type": page_type,
-                        "page_tags": page_tags,
-                        "page_importance": page_importance,
-                        "mode": "page_text_preextract_only",
-                        "raw": str(e),
-                        "parsed": pre_data,
-                        "pre_extracted": pre_data
-                    })
+            image_bytes = render_vision_page(
+                file_bytes=file_bytes,
+                page_number=page_index,
+                reduced=reduced
+            )
+
+            if not image_bytes:
+                result = {
+                    "page": page_number,
+                    "page_type": page_type,
+                    "page_tags": page_tags,
+                    "page_importance": page_importance,
+                    "mode": "page_no_text",
+                    "raw": "No readable text and page image render failed.",
+                    "parsed": {
+                        "notes": "Page could not be analyzed."
+                    },
+                    "pre_extracted": {}
+                }
 
             else:
-                try:
-                    job["current_step"] = "rendering scanned PDF page"
+                store.publish(job, current_step="running AI image analysis")
 
-                    png_bytes = render_pdf_page_to_png(
-                        file_bytes=file_bytes,
-                        page_number=page_index,
-                        zoom=2
-                    )
+                raw, parsed = analyze_image_with_ai(client, image_bytes)
+                parsed = sanitize_plan_data(parsed or {})
+                add_image_evidence(parsed, pre_data, sheet_info, page_number)
+                page_type = sheet_info["page_type"]
+                page_tags = classify_plan_page_tags(page_text, page_type)
+                page_importance = score_page_importance(page_type, page_tags)
 
-                    if not png_bytes:
-                        page_results.append({
-                            "page": page_number,
-                            "page_type": page_type,
-                            "page_tags": page_tags,
-                            "page_importance": page_importance,
-                            "mode": "page_no_text",
-                            "raw": "No readable text and page image render failed.",
-                            "parsed": {
-                                "notes": "Page could not be analyzed."
-                            },
-                            "pre_extracted": {}
-                        })
+                result = {
+                    "page": page_number,
+                    "page_type": page_type,
+                    "page_tags": page_tags,
+                    "page_importance": page_importance,
+                    "mode": "page_image",
+                    "raw": raw,
+                    "parsed": parsed,
+                    "pre_extracted": {}
+                }
 
-                    else:
-                        job["current_step"] = "running AI image analysis"
-                        
-                        raw, parsed = analyze_image_with_ai(client, png_bytes)
-                        parsed = sanitize_plan_data(parsed or {})
-                        add_image_evidence(parsed, pre_data, sheet_info, page_number)
-                        page_type = sheet_info["page_type"]
-                        page_tags = classify_plan_page_tags(page_text, page_type)
-                        page_importance = score_page_importance(page_type, page_tags)
+        except Exception as e:
+            check_memory_error(e)
+            result = {
+                "page": page_number,
+                "page_type": page_type,
+                "page_tags": page_tags,
+                "page_importance": page_importance,
+                "mode": "page_image_error",
+                "raw": type(e).__name__,
+                "parsed": {
+                    "notes": "Image analysis failed for this page."
+                },
+                "pre_extracted": {}
+            }
 
-                        page_results.append({
-                            "page": page_number,
-                            "page_type": page_type,
-                            "page_tags": page_tags,
-                            "page_importance": page_importance,
-                            "mode": "page_image",
-                            "raw": raw,
-                            "parsed": parsed,
-                            "pre_extracted": {}
-                        })
+    if reduced and result.get("mode") in {"page_image", "schedule_image", "schedule_fallback"}:
+        result["reduced_image"] = True
+    result.update(sheet_info)
+    result["source_text"] = page_text or ""
+    if not result.get("pre_extracted"):
+        result["pre_extracted"] = pre_data
+        result["parsed"] = merge_plan_data(
+            pre_data, result.get("parsed") or {}
+        )
 
-                except Exception as e:
-                    page_results.append({
-                        "page": page_number,
-                        "page_type": page_type,
-                        "page_tags": page_tags,
-                        "page_importance": page_importance,
-                        "mode": "page_image_error",
-                        "raw": str(e),
-                        "parsed": {
-                            "notes": "Image analysis failed for this page."
-                        },
-                        "pre_extracted": {}
-                    })
+    return result
 
-            page_results[-1].update(sheet_info)
-            page_results[-1]["source_text"] = page_text or ""
-            if not page_results[-1].get("pre_extracted"):
-                page_results[-1]["pre_extracted"] = pre_data
-                page_results[-1]["parsed"] = merge_plan_data(
-                    pre_data, page_results[-1].get("parsed") or {}
-                )
 
-            job["pages_processed"] = page_number
-            job["progress"] = int((page_number / pages_to_process) * 90)
+def _build_report(job):
+    from evidence_engine import collect_page_evidence, compact_page_evidence
+    target = job["pages_target"]
+    store.publish(job, progress=92, current_page=None, current_step="checking measurements across sheets")
+    _log(job, "merging")
+    pages = []
 
-        job.update(progress=92, current_step="checking measurements across sheets")
-        final_result = merge_page_results(page_results)
-        if total_pages > pages_to_process:
-            final_result["plan_scores"].update(estimate_confidence="Partial set", estimate_confidence_score=None)
-        from evidence_engine import compact_page_evidence
-        page_results = compact_page_evidence(page_results)
+    def records():
+        for page in store.iter_pages(job["job_id"], target):
+            # Only one uncompressed checkpoint at a time. Each observation is
+            # archived once, with references from the compact sheet records.
+            pages.extend(compact_page_evidence([page]))
+            yield page
 
-        job.update(progress=97, current_step="preparing report")
-        _finish_job(job, result={
-            "mode": "background_pdf_mvp",
-            "pages_requested": total_pages,
-            "pages_analyzed": pages_to_process,
-            "parsed": final_result,
-            "page_results": page_results
-        })
+    evidence = collect_page_evidence(records())
+    if len(pages) != target:
+        raise ValueError("Missing pages in plan archive")
+    final = merge_page_results(pages, evidence=evidence)
+    reduced = [str(p["page"]) for p in pages if p.get("reduced_image")]
+    if reduced:
+        final.setdefault("quantity_review_notes", []).append(
+            "Verify small print against the PDF. Reduced scan detail was used on page(s) " + ", ".join(reduced) + ".")
+        final["plan_scores"].update(estimate_confidence="Verify reduced scans", estimate_confidence_score=None)
+    if job["total_pages"] > target:
+        final["plan_scores"].update(estimate_confidence="Partial set", estimate_confidence_score=None)
+    store.publish(job, progress=97, current_step="preparing report")
+    _finish_job(job, result={
+        "mode": "background_pdf_mvp", "pages_requested": job["total_pages"],
+        "pages_analyzed": target, "parsed": final, "page_results": pages
+    })
 
-    except Exception as e:
-        print("Background plan job error:", job_id, type(e).__name__)
-        traceback.print_exc()
 
-        _finish_job(job, error="The server could not finish the plan. Check the server log for this job.")
+def _batch(job, client, source):
+    job_id = job["job_id"]
+    if not job["pages_target"]:
+        store.publish(job, status="processing", current_step="checking PDF")
+        if not job["filename"].lower().endswith(".pdf"):
+            _finish_job(job, error="Background plan jobs currently support PDF files only.")
+            return
+        total = get_pdf_page_count(source) or 0
+        if total <= 0:
+            _finish_job(job, error="Could not read PDF page count.")
+            return
+        job.update(total_pages=total, pages_target=min(total, MAX_MVP_PAGES))
+
+    target = job["pages_target"]
+    start = store.saved_count(job_id, target)
+    store.publish(job, status="processing", pages_processed=start, current_page=None,
+                  progress=int(90 * start / target), current_step="opening saved pages")
+    if start == target:
+        # This invocation needs neither the PDF nor a model client.
+        _build_report(job)
+        return
+    stop = min(target, start + BATCH_SIZE)
+    sheets = iter_pdf_sheets(source, stop, start=start)
+    try:
+        for number in range(start + 1, stop + 1):
+            reduced = job.get("reduce_page") == number
+            store.publish(job, current_step="extracting page text", current_page=number)
+            _log(job, "reading with smaller scans" if reduced else "reading")
+            record = _read_one(job, client, source, number, next(sheets), reduced)
+            store.save_page(job_id, record)
+            del record
+            job.pop("reduce_page", None)
+            store.publish(job, pages_processed=number, progress=int(90 * number / target),
+                          current_step="page saved")
+            release_pdf_cache()
+            gc.collect()
     finally:
+        sheets.close()
         release_pdf_cache()
+    _log(job, "batch saved")
 
 
-def start_plan_job(job_id, client, file_bytes, filename):
-    thread = threading.Thread(
-        target=process_plan_job,
-        args=(job_id, client, file_bytes, filename),
-        daemon=True
-    )
-    thread.start()
+def _memory(pid="self"):
+    try:
+        stats = Path(f"/proc/{pid}/statm").read_text().split()
+        page = os.sysconf("SC_PAGE_SIZE")
+        return int(stats[0]) * page, int(stats[1]) * page
+    except (OSError, IndexError, ValueError, AttributeError):
+        return 0, 0
+
+
+def _host_anon_mib():
+    # Use only a small container's own memory controller. A host-wide reading
+    # would make unrelated jobs on a development machine block this application.
+    for name, key, limit in (("/sys/fs/cgroup/memory.stat", "anon", "memory.max"),
+                             ("/sys/fs/cgroup/memory/memory.stat", "total_rss", "memory.limit_in_bytes")):
+        try:
+            path = Path(name)
+            if not 0 < int(path.with_name(limit).read_text()) <= 640 * _MIB:
+                continue
+            stats = dict(line.split() for line in path.read_text().splitlines())
+            return (int(stats[key]) + int(stats.get("shmem", 0))) // _MIB
+        except (OSError, KeyError, ValueError):
+            pass
+    return 0
+
+
+def _guard_child(budget):
+    # Restrict only the standalone child on Linux. This catches sudden native
+    # allocation spikes between supervisor samples, e.g. a giant source bitmap.
+    if not sys.platform.startswith("linux"):
+        return
+    import resource
+    virtual, resident = _memory()
+    if not virtual or not resident:
+        return
+    headroom = budget * _MIB - resident
+    if headroom < 20 * _MIB:
+        raise MemoryError()
+    current, hard = resource.getrlimit(resource.RLIMIT_AS)
+    target = virtual + headroom
+    if current != resource.RLIM_INFINITY:
+        target = min(target, current)
+    resource.setrlimit(resource.RLIMIT_AS, (target, hard))
+
+
+def _child_main():
+    # The parent owns both locks. No API keys, PDF paths or job tokens on argv.
+    job_id, budget = sys.stdin.readline().split()
+    job = store.status(job_id)
+    client = None
+    if not job["pages_target"] or store.saved_count(job_id, job["pages_target"]) < job["pages_target"]:
+        from openai import OpenAI
+        client = OpenAI(api_key=os.environ["OPENAI_API_KEY"])
+    _guard_child(int(budget))
+    _batch(job, client, store.directory(job_id) / "source.pdf")
+
+
+def _run_child(job, lease, slot):
+    base = max(_memory()[1] // _MIB, _host_anon_mib())
+    budget = min(_MAX_CHILD_MIB, _MAX_COMBINED_MIB - base)
+    if budget < 110:
+        return _MEMORY_EXIT
+    # Inherited advisory locks prevent two workers from processing the same
+    # sheets if a Gunicorn worker is replaced while its last batch is running.
+    locks = {"pass_fds": (lease.fileno(), slot.fileno())} if os.name == "posix" else {}
+    command = [sys.executable, str(Path(__file__).resolve()), "--pdf-batch"]
+    peak = 0
+    with subprocess.Popen(command, stdin=subprocess.PIPE, **locks) as process:
+        process.stdin.write((job["job_id"] + " " + str(budget) + "\n").encode("ascii"))
+        process.stdin.close()
+        while True:
+            try:
+                code = process.wait(timeout=.2)
+                break
+            except subprocess.TimeoutExpired:
+                child = _memory(process.pid)[1] // _MIB
+                combined = max(child + _memory()[1] // _MIB, _host_anon_mib())
+                peak = max(peak, combined)
+                if child > budget or combined > _MAX_COMBINED_MIB:
+                    process.kill()
+                    process.wait()
+                    code = _MEMORY_EXIT
+                    break
+    _log(store.status(job["job_id"]),
+         f"batch exit={code} sampled_combined_mib={peak} child_budget_mib={budget}")
+    return code
+
+
+def _pause(job_id, memory=False):
+    job = store.status(job_id)
+    if job["status"] in ("complete", "failed"):
+        return
+    target = job["pages_target"]
+    saved = store.saved_count(job_id, target)
+    where = "before opening the PDF" if not target else (
+        "on page " + str(saved + 1) if saved < target else "while building the report")
+    if memory:
+        error = "The memory safeguard stopped processing " + where + "."
+        if saved < target:
+            job["reduce_page"] = saved + 1
+            error += " The next attempt will use smaller images for that page."
+    else:
+        error = "The PDF worker stopped " + where + "."
+    _log(job, error)
+    store.publish(job, status="paused", current_step="interrupted", error=error,
+                  pages_processed=saved, progress=int(90 * saved / max(target, 1)))
+
+
+def _run_locked(lease, job, client, source):
+    job_id = job["job_id"]
+    with lease:
+        try:
+            with store.processing_slot() as slot:
+                while job["status"] not in ("complete", "failed", "paused"):
+                    prior = store.saved_count(job_id, job["pages_target"])
+                    if client is _ISOLATED:
+                        code = _run_child(job, lease, slot)
+                        if code != 0:
+                            _pause(job_id, memory=(code == _MEMORY_EXIT))
+                            return
+                    else:
+                        # Synchronous/offline tools can inject their own client.
+                        _batch(job, client, source)
+                    job = store.status(job_id)
+                    if job["status"] == "processing" and job["pages_processed"] <= prior:
+                        _pause(job_id)
+                        return
+        except MemoryError:
+            _pause(job_id, memory=True)
+        except Exception as exc:
+            _log(job, "processing interrupted " + type(exc).__name__)
+            traceback.print_tb(exc.__traceback__)
+            # An interrupted owner lock also lets the dashboard detect a pause
+            # even when a storage failure makes publishing impossible.
+            try:
+                _pause(job_id)
+            except OSError:
+                pass
+
+
+
+def _launch(job_id, client, stream, background):
+    """Claim before spawning. Resume only existing work and never replace a job's PDF."""
+    lease = store.claim(job_id)
+    if lease is None:
+        # A completion is visible before the last child exits and drops its lock.
+        state = store.status(job_id)["status"]
+        return state if state in ("complete", "failed") else "active"
+    handed_off = False
+    try:
+        job = store.status(job_id)
+        if stream is None and store.expired(job_id):
+            raise FileNotFoundError("Saved work has expired")
+        if job["status"] in ("complete", "failed"):
+            return job["status"]
+        folder = store.directory(job_id)
+        source = folder / "source.pdf"
+        if stream is not None and not source.exists():
+            store.save_pdf(job_id, stream)
+        if not source.is_file():
+            raise FileNotFoundError("Plan input is unavailable")
+        store.publish(job, current_step="waiting for PDF processing", status="queued", error=None)
+        _log(job, "queued")
+        if background:
+            thread = threading.Thread(target=_run_locked, args=(lease, job, client, source),
+                                      name="plan-" + job_id[:8], daemon=True)
+            thread.start()
+            handed_off = True
+        else:
+            _run_locked(lease, job, client, source)
+        return "queued"
+    finally:
+        if not handed_off:
+            lease.close()
+
+
+def start_plan_job(job_id, client=_ISOLATED, file_bytes=None, filename=None):
+    stream = io.BytesIO(file_bytes) if isinstance(file_bytes, (bytes, bytearray)) else file_bytes
+    return _launch(job_id, client, stream, background=True)
+
+
+def resume_plan_job(job_id, client=_ISOLATED):
+    return _launch(job_id, client, None, background=True)
+
+
+def process_plan_job(job_id, client, file_bytes, filename):
+    """Synchronous entry for the existing offline analyzer and integration tests."""
+    return _launch(job_id, client, io.BytesIO(file_bytes), background=False)
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--pdf-batch"]:
+    try:
+        _child_main()
+    except MemoryError:
+        os._exit(_MEMORY_EXIT)
+    except Exception as exc:
+        print("AIas batch interrupted", type(exc).__name__, flush=True)
+        traceback.print_tb(exc.__traceback__)
+        sys.exit(1)
