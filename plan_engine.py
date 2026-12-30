@@ -10,7 +10,7 @@ from quantity_engine import extract_quantity_data, schedule_readings
 
 from takeoff import collect_takeoff, page_evidence
 
-ANALYZER_VERSION = "2.3.2"
+ANALYZER_VERSION = "2.3.3"
 
 # PDF support
 try:
@@ -252,6 +252,22 @@ def iter_pdf_sheets(file_bytes, limit=None, start=0):
             release_pdf_cache()
             yield text, info, layout
             text = info = layout = page = None
+
+
+def compact_pdf_sheet(source, index):
+    """A single-sheet retry. Skip the expensive layout dictionary and image inventory."""
+    with _PDF_LOCK, _pdf_document(source) as document:
+        page = document[index]
+        text = (page.get_text("text", flags=fitz.TEXTFLAGS_TEXT) or "")[:32000]
+    info = identify_sheet(text)
+    kind = info["page_type"]
+    info["sheet_facts"] = page_facts(text, kind)
+    info["schedule_readings"] = schedule_readings(text, kind, [])
+    info["native_takeoff"] = page_evidence(text, info, [])
+    info["visual_schedule"] = kind in {
+        "electrical", "plumbing", "mechanical", "window_schedule", "door_schedule", "schedule",
+    } and len(text.strip()) < 500
+    return text, info, []
 
 
 def classify_plan_page(text):
@@ -1507,11 +1523,12 @@ def schedule_images(file_bytes, index, reduced=False):
         boxes = [fitz.Rect(left*w, top*h, (left+.53)*w, (top+.53)*h)
                  for top in (0, .47) for left in (0, .47)]
         try:
-            boxes.extend(_table_crops(page))
+            if not reduced:
+                boxes.extend(_table_crops(page))
         except (ValueError, RuntimeError, AttributeError) as error:
             check_memory_error(error)
         for n, box in enumerate(boxes):
-            edge = (1060 if n < 4 else 1280) if reduced else (1500 if n < 4 else 1780)
+            edge = 960 if reduced else (1500 if n < 4 else 1780)
             zoom = min(3, (edge - 2) / max(box.width, box.height))
             pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), clip=box, alpha=False,
                                   colorspace=fitz.csGRAY if reduced else fitz.csRGB)
